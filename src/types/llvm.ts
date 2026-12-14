@@ -16,6 +16,30 @@ export interface PipelineStageDetail {
   sampleOutput: string;
 }
 
+export interface TargetDeepDiveTopic {
+  id: string;
+  indexLabel: string;
+  title: string;
+  subtitle: string;
+  phaseTag: string;
+  overview: string;
+  architectureFlow: {
+    step: string;
+    component: string;
+    detail: string;
+  }[];
+  keyRulesAndPitfalls: {
+    title: string;
+    description: string;
+    severity: 'critical' | 'tip';
+  }[];
+  codeTabs: {
+    label: string;
+    filePath: string;
+    code: string;
+  }[];
+}
+
 export interface TargetHookSpec {
   className: string;
   methodSignature: string;
@@ -77,7 +101,7 @@ export interface PhaseCapabilityGroup {
 }
 
 // ==========================================
-// Real In-Browser LLVM IR & Debugger Types
+// Real In-Browser LLVM IR, Opt & Debugger Types
 // ==========================================
 
 export type PassId =
@@ -86,24 +110,40 @@ export type PassId =
   | 'sccp'
   | 'gvn'
   | 'licm'
+  | 'simplifycfg'
   | 'dce'
   | 'structurize-cfg';
+
+export type OptPresetFlag = '-O0' | '-O1' | '-O2' | '-O3' | 'custom';
+
+export type PrintDumpOption =
+  | 'print-after-all'
+  | 'print-after-pass'
+  | 'print-before-all'
+  | 'print-changed';
+
+export interface IRDiffLine {
+  kind: 'same' | 'added' | 'removed';
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+}
 
 export interface IRInstruction {
   id: string;
   raw: string;
-  dest?: string; // e.g. "%0" or "%sum.1"
-  opcode: string; // alloca, store, load, add, sub, mul, sdiv, srem, shl, icmp, br, ret, phi, call, getelementptr
-  type?: string; // i32, i1, ptr, void
-  args: string[]; // parsed operands / metadata tokens
-  pred?: string; // for icmp: eq, ne, slt, sle, sgt, sge
+  dest?: string;
+  opcode: string;
+  type?: string;
+  args: string[];
+  pred?: string;
   phiPairs?: { val: string; label: string }[];
   brCond?: string;
   brTrue?: string;
   brFalse?: string;
   brTarget?: string;
   comment?: string;
-  isUniform?: boolean; // GPU UniformityAnalysis flag
+  isUniform?: boolean;
 }
 
 export interface IRBasicBlock {
@@ -125,11 +165,14 @@ export interface IRFunction {
 
 export interface PassExecutionLog {
   passId: PassId;
+  llvmPassClass: string;
   passName: string;
   changed: boolean;
   summary: string;
   actions: string[];
+  beforeIR: string;
   irSnapshot: string;
+  diffLines: IRDiffLine[];
 }
 
 export interface SandboxPreset {
@@ -159,8 +202,8 @@ export interface DebuggerState {
   instIndex: number;
   stepCount: number;
   registers: Record<string, number | string>;
-  memory: Record<string, number[]>; // alloca slot -> array/scalar values
-  sharedMemory: Record<string, number[]>; // GPU addrspace(3)
+  memory: Record<string, number[]>;
+  sharedMemory: Record<string, number[]>;
   returnValue: number | string | null;
   trace: DebuggerStepEvent[];
   errorMessage?: string;

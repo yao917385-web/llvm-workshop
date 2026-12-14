@@ -8,19 +8,33 @@ import {
   GitBranch,
   Cpu,
   Layers,
+  Terminal,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { SANDBOX_PRESETS } from '../data/curriculumData';
 import {
   compileMiniCToIR,
   createDebugger,
   formatLLVMIR,
+  formatOptPrintDump,
   lowerToTargetAssembly,
+  OPT_LEVEL_PIPELINES,
   parseLLVMIR,
+  parsePassesCliFlag,
   PASS_LABELS,
   runPassPipeline,
   stepDebugger,
 } from '../engine/llvmSimulator';
-import { DebuggerState, IRBasicBlock, IRFunction, PassId, TargetTrack } from '../types/llvm';
+import {
+  DebuggerState,
+  IRBasicBlock,
+  IRFunction,
+  OptPresetFlag,
+  PassId,
+  PrintDumpOption,
+  TargetTrack,
+} from '../types/llvm';
 
 interface OnlineDebuggerProps {
   track: TargetTrack;
@@ -31,6 +45,7 @@ interface OnlineDebuggerProps {
 const ALL_PASSES: PassId[] = [
   'mem2reg',
   'instcombine',
+  'simplifycfg',
   'sccp',
   'gvn',
   'licm',
@@ -38,7 +53,7 @@ const ALL_PASSES: PassId[] = [
   'structurize-cfg',
 ];
 
-type InspectorTab = 'debugger' | 'cfg' | 'asm' | 'logs';
+type InspectorTab = 'explorer' | 'debugger' | 'cfg' | 'asm';
 
 export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
   track,
@@ -56,10 +71,20 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
   const [enabledPasses, setEnabledPasses] = useState<PassId[]>(
     currentPreset.recommendedPasses
   );
+  const [optFlag, setOptFlag] = useState<OptPresetFlag>('custom');
+  const [customPassesText, setCustomPassesText] = useState<string>(
+    currentPreset.recommendedPasses.join(',')
+  );
+  const [printMode, setPrintMode] = useState<PrintDumpOption>('print-after-all');
+  const [filterPrintPass, setFilterPrintPass] = useState<PassId | 'all'>('all');
+  const [explorerView, setExplorerView] = useState<'diff' | 'dump'>('diff');
+  const [selectedDiffIdx, setSelectedDiffIdx] = useState<number>(0);
+  const [copiedDump, setCopiedDump] = useState<boolean>(false);
+
   const [argValues, setArgValues] = useState<Record<string, number>>(
     currentPreset.defaultArgs
   );
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('debugger');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('explorer');
   const [breakpoints, setBreakpoints] = useState<Set<string>>(new Set());
   const [selectedSnapshotIdx, setSelectedSnapshotIdx] = useState<number | 'final'>('final');
 
@@ -73,13 +98,21 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
         setMode(gpuPreset.mode);
         setSourceCode(gpuPreset.code);
         setEnabledPasses(gpuPreset.recommendedPasses);
+        setCustomPassesText(gpuPreset.recommendedPasses.join(','));
         setArgValues(gpuPreset.defaultArgs);
         onTrackChange('gpu');
+        setInspectorTab('explorer');
       }
     } else if (ALL_PASSES.includes(highlightedPassId as PassId)) {
       const pid = highlightedPassId as PassId;
-      setEnabledPasses((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
-      setInspectorTab('logs');
+      setEnabledPasses((prev) => {
+        const next = prev.includes(pid) ? prev : [...prev, pid];
+        setCustomPassesText(next.join(','));
+        return next;
+      });
+      setPrintMode('print-after-pass');
+      setFilterPrintPass(pid);
+      setInspectorTab('explorer');
     }
   }, [highlightedPassId, onTrackChange]);
 
@@ -90,17 +123,45 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
     setMode(p.mode);
     setSourceCode(p.code);
     setEnabledPasses(p.recommendedPasses);
+    setCustomPassesText(p.recommendedPasses.join(','));
+    setOptFlag('custom');
     setArgValues(p.defaultArgs);
     setBreakpoints(new Set());
     setSelectedSnapshotIdx('final');
+    setSelectedDiffIdx(0);
     onTrackChange(p.track);
   };
 
-  const togglePass = (pid: PassId) => {
+  const handleSelectOptLevel = (lvl: Exclude<OptPresetFlag, 'custom'>) => {
+    setOptFlag(lvl);
+    const base = [...OPT_LEVEL_PIPELINES[lvl]];
+    if (track === 'gpu' && lvl !== '-O0' && !base.includes('structurize-cfg')) {
+      base.push('structurize-cfg');
+    }
+    setEnabledPasses(base);
+    setCustomPassesText(base.join(','));
     setSelectedSnapshotIdx('final');
-    setEnabledPasses((prev) =>
-      prev.includes(pid) ? prev.filter((x) => x !== pid) : [...prev, pid]
-    );
+    setSelectedDiffIdx(0);
+  };
+
+  const handleCustomPassesChange = (text: string) => {
+    setOptFlag('custom');
+    setCustomPassesText(text);
+    const parsed = parsePassesCliFlag(text, track);
+    setEnabledPasses(parsed);
+    setSelectedSnapshotIdx('final');
+    setSelectedDiffIdx(0);
+  };
+
+  const togglePass = (pid: PassId) => {
+    setOptFlag('custom');
+    setSelectedSnapshotIdx('final');
+    setSelectedDiffIdx(0);
+    setEnabledPasses((prev) => {
+      const next = prev.includes(pid) ? prev.filter((x) => x !== pid) : [...prev, pid];
+      setCustomPassesText(next.join(','));
+      return next;
+    });
   };
 
   // Compile & Run Pass Pipeline
@@ -116,16 +177,24 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
       }
 
       const targetAsm = lowerToTargetAssembly(displayFn, track);
+      const optDumpText = formatOptPrintDump(
+        formatLLVMIR(initialFn),
+        logs,
+        printMode,
+        filterPrintPass,
+        initialFn.name
+      );
 
       return {
         ok: true as const,
-        initialIRText,
+        initialIRText: formatLLVMIR(initialFn),
         initialFn,
         finalFn,
         displayFn,
         displayIRText: formatLLVMIR(displayFn),
         logs,
         targetAsm,
+        optDumpText,
       };
     } catch (err) {
       return {
@@ -133,7 +202,7 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
         error: err instanceof Error ? err.message : '编译或 IR 解析失败',
       };
     }
-  }, [mode, sourceCode, enabledPasses, selectedSnapshotIdx, track]);
+  }, [mode, sourceCode, enabledPasses, selectedSnapshotIdx, track, printMode, filterPrintPass]);
 
   // Debugger state
   const [dbgState, setDbgState] = useState<DebuggerState>(() =>
@@ -200,7 +269,6 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
     });
   };
 
-  // Derive editable input parameters from function + GPU tid
   const paramKeys = useMemo(() => {
     if (!compileResult.ok) return [];
     const keys = compileResult.displayFn.params.map((p) =>
@@ -212,16 +280,39 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
     return keys;
   }, [compileResult]);
 
+  const activeDiffLog =
+    compileResult.ok && compileResult.logs.length > 0
+      ? compileResult.logs[Math.min(selectedDiffIdx, compileResult.logs.length - 1)]
+      : null;
+
+  const simulatedOptCmd = useMemo(() => {
+    const passStr = enabledPasses.length > 0 ? `-passes="${enabledPasses.join(',')}"` : '-O0';
+    const printFlag =
+      printMode === 'print-after-pass'
+        ? filterPrintPass === 'all'
+          ? '-print-after-all'
+          : `-print-after=${filterPrintPass}`
+        : `-${printMode}`;
+    return `opt ${passStr} ${printFlag} input.ll -S`;
+  }, [enabledPasses, printMode, filterPrintPass]);
+
+  const handleCopyDump = () => {
+    if (!compileResult.ok) return;
+    navigator.clipboard?.writeText(compileResult.optDumpText).catch(() => {});
+    setCopiedDump(true);
+    setTimeout(() => setCopiedDump(false), 1500);
+  };
+
   return (
     <div className="mx-auto max-w-7xl px-6 py-8 space-y-6">
       {/* Top Workspace Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            在线 LLVM IR 编译优化与单步调试台
+            Compiler Explorer (opt -print-after) 与单步调试台
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            实时将 C 子集降级为非 SSA IR，自由组合 Pass 流水线观察 CFG 演化，点击指令行号设置断点并逐条追踪寄存器与栈内存状态
+            输入 C 或 LLVM IR，通过 -O0/-O2/-O3 或自定义 -passes= 流水线实时查看 -print-after-all 与 Before/After Diff，同时支持 CFG 可视化与 SSA 单步调试
           </p>
         </div>
 
@@ -250,7 +341,7 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
         </div>
       </div>
 
-      {/* Preset Selector & Pass Pipeline Bar */}
+      {/* Preset Selector & Opt CLI Pipeline Control */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -300,10 +391,45 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
 
         <p className="text-xs text-slate-600">{currentPreset.explanation}</p>
 
-        {/* Pass Pipeline Toggles */}
+        {/* Opt Level + -passes CLI Input */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 border-t border-slate-100 pt-3 items-center">
+          <div className="lg:col-span-5 flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-semibold text-slate-700 mr-1">优化选项:</span>
+            {(['-O0', '-O1', '-O2', '-O3'] as const).map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => handleSelectOptLevel(lvl)}
+                className={`rounded-md px-2.5 py-1 font-mono text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  optFlag === lvl
+                    ? 'bg-sky-600 text-white'
+                    : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {lvl}
+              </button>
+            ))}
+          </div>
+
+          <div className="lg:col-span-7 flex items-center gap-2">
+            <label className="flex-1 flex items-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5">
+              <Terminal className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+              <span className="font-mono text-xs text-slate-500 shrink-0">-passes=</span>
+              <input
+                type="text"
+                value={customPassesText}
+                onChange={(e) => handleCustomPassesChange(e.target.value)}
+                placeholder="mem2reg,instcombine,simplifycfg,sccp,gvn,licm,dce"
+                className="w-full bg-transparent font-mono text-xs text-slate-900 focus:outline-none"
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* Individual Pass Toggles */}
         <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
           <span className="text-xs font-semibold text-slate-700 mr-1">
-            Opt Pass 流水线:
+            快捷增删 Pass:
           </span>
           {ALL_PASSES.map((pid) => {
             const active = enabledPasses.includes(pid);
@@ -330,9 +456,8 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
 
       {/* Main Two-Zone Split Workbench */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Zone: Input Editor + Compiled IR with Breakpoints (6 cols) */}
-        <div className="lg:col-span-6 space-y-4">
-          {/* Source / Raw IR Editor */}
+        {/* Left Zone: Input Editor + Final Compiled IR with Breakpoints (5 cols) */}
+        <div className="lg:col-span-5 space-y-4">
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5">
               <span className="text-xs font-semibold text-slate-700">
@@ -352,7 +477,6 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
             />
           </div>
 
-          {/* Error Banner if syntax/parse fails */}
           {!compileResult.ok && (
             <div
               role="alert"
@@ -366,20 +490,16 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
             </div>
           )}
 
-          {/* Optimized LLVM IR Viewer with Breakpoints & Step Cursor */}
           {compileResult.ok && (
             <div className="rounded-xl border border-slate-800 bg-slate-950 text-slate-100 overflow-hidden">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-4 py-2.5">
                 <div className="text-xs font-semibold text-slate-200">
-                  2. 优化后 LLVM IR（点击行号设断点）
+                  2. 最终 IR / 单步断点视图
                 </div>
-                <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                  <span>
-                    当前视图:{' '}
-                    {selectedSnapshotIdx === 'final'
-                      ? '最终优化输出'
-                      : compileResult.logs[selectedSnapshotIdx]?.passName}
-                  </span>
+                <div className="text-[11px] text-slate-400">
+                  {selectedSnapshotIdx === 'final'
+                    ? '当前: 最终输出'
+                    : `快照: ${compileResult.logs[selectedSnapshotIdx]?.passName}`}
                 </div>
               </div>
 
@@ -391,7 +511,8 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                 </div>
 
                 {compileResult.displayFn.blocks.map((block) => {
-                  const isCurrentBlock = dbgState.currentBlock === block.label && dbgState.status !== 'finished';
+                  const isCurrentBlock =
+                    dbgState.currentBlock === block.label && dbgState.status !== 'finished';
                   return (
                     <div key={block.label} className="mt-2">
                       <div
@@ -419,9 +540,7 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                           <div
                             key={inst.id}
                             className={`group flex items-start gap-2 rounded px-2 transition-colors ${
-                              isPC
-                                ? 'bg-amber-500/20 text-amber-100'
-                                : 'hover:bg-slate-900'
+                              isPC ? 'bg-amber-500/20 text-amber-100' : 'hover:bg-slate-900'
                             }`}
                           >
                             <button
@@ -457,15 +576,18 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
           )}
         </div>
 
-        {/* Right Zone: Debugger Controls, Live CFG, Registers, Assembly, Logs (6 cols) */}
-        <div className="lg:col-span-6 space-y-4">
+        {/* Right Zone: Compiler Explorer (opt -print-after + Diff) + Step Debugger + CFG + Asm (7 cols) */}
+        <div className="lg:col-span-7 space-y-4">
           {/* Interactive Debugger Control Bar */}
           <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleRunUntilBreak}
+                  onClick={() => {
+                    setInspectorTab('debugger');
+                    handleRunUntilBreak();
+                  }}
                   disabled={!compileResult.ok}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                 >
@@ -474,7 +596,10 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleStep}
+                  onClick={() => {
+                    setInspectorTab('debugger');
+                    handleStep();
+                  }}
                   disabled={!compileResult.ok || dbgState.status === 'finished'}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                 >
@@ -510,7 +635,6 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
               </div>
             </div>
 
-            {/* Editable Function Parameters */}
             {paramKeys.length > 0 && (
               <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-3">
                 <span className="text-xs font-semibold text-slate-600">运行入参:</span>
@@ -532,15 +656,15 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
             )}
           </div>
 
-          {/* Inspector Sub-Tabs */}
+          {/* Inspector Tabs */}
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-            <div className="flex items-center gap-1 border-b border-slate-200 bg-slate-50 px-3 pt-2">
+            <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50 px-3 pt-2">
               {(
                 [
+                  { id: 'explorer', label: `opt -print-after 与 Diff (${compileResult.ok ? compileResult.logs.length : 0})` },
                   { id: 'debugger', label: 'SSA 寄存器与单步轨迹' },
                   { id: 'cfg', label: '控制流图 (CFG)' },
                   { id: 'asm', label: track === 'cpu' ? 'CPU RISC-V 降级' : 'GPU PTX 降级' },
-                  { id: 'logs', label: `Pass 变换日志 (${compileResult.ok ? compileResult.logs.length : 0})` },
                 ] as { id: InspectorTab; label: string }[]
               ).map((tab) => (
                 <button
@@ -559,6 +683,213 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
             </div>
 
             <div className="p-4">
+              {/* TAB 1: Compiler Explorer (opt -print-after & Before/After Diff) */}
+              {inspectorTab === 'explorer' && compileResult.ok && (
+                <div className="space-y-4">
+                  {/* Simulated opt command + view mode */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                    <div className="font-mono text-[11px] text-slate-700 truncate">
+                      $ {simulatedOptCmd}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setExplorerView('diff')}
+                        className={`rounded px-2.5 py-1 text-xs font-medium ${
+                          explorerView === 'diff'
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        Pass Diff 对比
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExplorerView('dump')}
+                        className={`rounded px-2.5 py-1 text-xs font-medium ${
+                          explorerView === 'dump'
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        opt -print-after 终端流
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Print Option Controls */}
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-slate-600">打印选项:</span>
+                    {(
+                      [
+                        { id: 'print-after-all', label: '-print-after-all' },
+                        { id: 'print-after-pass', label: '-print-after=<pass>' },
+                        { id: 'print-changed', label: '-print-changed' },
+                        { id: 'print-before-all', label: '-print-before-all' },
+                      ] as { id: PrintDumpOption; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setPrintMode(opt.id);
+                          setExplorerView('dump');
+                        }}
+                        className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                          printMode === opt.id
+                            ? 'border-sky-600 bg-sky-50 text-sky-900 font-semibold'
+                            : 'border-slate-200 bg-white text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+
+                    {printMode === 'print-after-pass' && (
+                      <select
+                        value={filterPrintPass}
+                        onChange={(e) => setFilterPrintPass(e.target.value as PassId | 'all')}
+                        aria-label="选择要打印的 Pass"
+                        className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] text-slate-800 focus:border-sky-600 focus:outline-none"
+                      >
+                        <option value="all">all passes</option>
+                        {ALL_PASSES.map((pid) => (
+                          <option key={pid} value={pid}>
+                            {pid}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+
+                  {compileResult.logs.length === 0 ? (
+                    <div className="rounded-lg border border-slate-200 p-4 text-xs text-slate-500">
+                      当前为 -O0（未启用任何 Pass），请点击上方优化选项（如 -O2）或勾选具体 Pass 查看优化后的 IR 变换。
+                    </div>
+                  ) : explorerView === 'diff' ? (
+                    <div className="space-y-3">
+                      {/* Pass Step Picker */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {compileResult.logs.map((log, i) => {
+                          const isSelected = i === Math.min(selectedDiffIdx, compileResult.logs.length - 1);
+                          return (
+                            <button
+                              key={`${log.passId}-${i}`}
+                              type="button"
+                              onClick={() => {
+                                setSelectedDiffIdx(i);
+                                setSelectedSnapshotIdx(i);
+                              }}
+                              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                isSelected
+                                  ? 'border-sky-600 bg-sky-600 text-white'
+                                  : log.changed
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                                    : 'border-slate-200 bg-slate-50 text-slate-500 hover:text-slate-800'
+                              }`}
+                            >
+                              {i + 1}. {log.passId} {log.changed ? '(已变更)' : '(无变化)'}
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSnapshotIdx('final')}
+                          className="ml-auto text-xs font-medium text-sky-700 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          还原左侧为最终 IR
+                        </button>
+                      </div>
+
+                      {activeDiffLog && (
+                        <>
+                          {/* Transformation Actions Summary */}
+                          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-semibold text-slate-900">
+                                {activeDiffLog.llvmPassClass} — {activeDiffLog.passName}
+                              </span>
+                              <span
+                                className={
+                                  activeDiffLog.changed
+                                    ? 'font-semibold text-emerald-700'
+                                    : 'text-slate-500'
+                                }
+                              >
+                                {activeDiffLog.summary}
+                              </span>
+                            </div>
+                            <ul className="space-y-0.5 text-[11px] font-mono text-slate-600">
+                              {activeDiffLog.actions.map((a, idx) => (
+                                <li key={idx}>• {a}</li>
+                              ))}
+                            </ul>
+                          </div>
+
+                          {/* Line-by-line Unified Diff Viewer */}
+                          <div className="rounded-xl border border-slate-800 bg-slate-950 overflow-hidden">
+                            <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-2 text-[11px] text-slate-400">
+                              <span>
+                                IR Diff: Before {activeDiffLog.llvmPassClass} vs After {activeDiffLog.llvmPassClass}
+                              </span>
+                              <span>绿色 + 新增指令 · 红色 - 消除指令</span>
+                            </div>
+                            <div className="max-h-80 overflow-y-auto p-2 font-mono text-xs leading-5 code-scroll">
+                              {activeDiffLog.diffLines.map((line, lIdx) => (
+                                <div
+                                  key={lIdx}
+                                  className={`flex items-start px-2 ${
+                                    line.kind === 'added'
+                                      ? 'bg-emerald-950/70 text-emerald-300'
+                                      : line.kind === 'removed'
+                                        ? 'bg-red-950/70 text-red-300'
+                                        : 'text-slate-300'
+                                  }`}
+                                >
+                                  <span className="w-6 shrink-0 select-none text-slate-500">
+                                    {line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}
+                                  </span>
+                                  <span className="whitespace-pre-wrap break-all">{line.text}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-slate-800 bg-slate-950 overflow-hidden">
+                      <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-2 text-xs text-slate-300">
+                        <span className="font-mono">
+                          opt 输出流 ({printMode})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyDump}
+                          className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                        >
+                          {copiedDump ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                              <span>复制全部输出</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="max-h-[420px] overflow-auto p-4 font-mono text-xs leading-relaxed text-slate-200 code-scroll">
+                        <code>{compileResult.optDumpText}</code>
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 2: Step Debugger Registers & Trace */}
               {inspectorTab === 'debugger' && (
                 <div className="space-y-5">
                   {dbgState.errorMessage && (
@@ -568,7 +899,6 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                   )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    {/* Registers Table */}
                     <div className="rounded-lg border border-slate-200 overflow-hidden">
                       <div className="bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 border-b border-slate-200">
                         活跃 SSA 虚拟寄存器
@@ -590,7 +920,6 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                       </div>
                     </div>
 
-                    {/* Stack Memory Table */}
                     <div className="rounded-lg border border-slate-200 overflow-hidden">
                       <div className="bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 border-b border-slate-200">
                         Alloca 栈内存槽位
@@ -615,7 +944,6 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                     </div>
                   </div>
 
-                  {/* Step Trace */}
                   <div className="rounded-lg border border-slate-200 overflow-hidden">
                     <div className="bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 border-b border-slate-200">
                       执行轨迹与 Phi 节点解析记录
@@ -645,6 +973,7 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                 </div>
               )}
 
+              {/* TAB 3: CFG Visualizer */}
               {inspectorTab === 'cfg' && compileResult.ok && (
                 <CFGVisualizer
                   fn={compileResult.displayFn}
@@ -652,6 +981,7 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                 />
               )}
 
+              {/* TAB 4: Target Lowering Assembly */}
               {inspectorTab === 'asm' && compileResult.ok && (
                 <div className="space-y-4">
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
@@ -692,71 +1022,6 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                   </pre>
                 </div>
               )}
-
-              {inspectorTab === 'logs' && compileResult.ok && (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSnapshotIdx('final')}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                        selectedSnapshotIdx === 'final'
-                          ? 'bg-slate-900 text-white'
-                          : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      查看最终输出
-                    </button>
-                    {compileResult.logs.map((log, i) => (
-                      <button
-                        key={log.passId}
-                        type="button"
-                        onClick={() => setSelectedSnapshotIdx(i)}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                          selectedSnapshotIdx === i
-                            ? 'bg-sky-600 text-white'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                        }`}
-                      >
-                        {i + 1}. {log.passId}
-                      </button>
-                    ))}
-                  </div>
-
-                  {compileResult.logs.length === 0 ? (
-                    <div className="rounded-lg border border-slate-200 p-4 text-xs text-slate-500">
-                      当前未启用任何优化 Pass，左侧显示原始前端未优化 IR。
-                    </div>
-                  ) : (
-                    <div className="space-y-2 max-h-80 overflow-y-auto">
-                      {compileResult.logs.map((log, idx) => (
-                        <div
-                          key={log.passId}
-                          className="rounded-lg border border-slate-200 p-3 space-y-1.5"
-                        >
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="font-semibold text-slate-900">
-                              {idx + 1}. {log.passName}
-                            </span>
-                            <span
-                              className={
-                                log.changed ? 'text-emerald-700 font-medium' : 'text-slate-400'
-                              }
-                            >
-                              {log.summary}
-                            </span>
-                          </div>
-                          <ul className="space-y-1 text-xs text-slate-600 font-mono">
-                            {log.actions.map((a, aIdx) => (
-                              <li key={aIdx}>• {a}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
           </div>
         </div>
@@ -773,7 +1038,6 @@ const CFGVisualizer: React.FC<{ fn: IRFunction; activeBlock: string | null }> = 
   fn,
   activeBlock,
 }) => {
-  // BFS layering for deterministic clean DAG/CFG placement
   const layout = useMemo(() => {
     const blocks = fn.blocks;
     const layers = new Map<string, number>();
@@ -792,7 +1056,6 @@ const CFGVisualizer: React.FC<{ fn: IRFunction; activeBlock: string | null }> = 
           }
         }
       }
-      // Fallback for unreachable blocks if any
       blocks.forEach((b, i) => {
         if (!layers.has(b.label)) layers.set(b.label, i);
       });
@@ -837,7 +1100,7 @@ const CFGVisualizer: React.FC<{ fn: IRFunction; activeBlock: string | null }> = 
       <div className="flex items-center justify-between text-xs text-slate-500">
         <span className="inline-flex items-center gap-1.5">
           <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>共 {fn.blocks.length} 个基本块 · 绿色为 True/顺序边 · 琥珀色虚线为回边/False 边</span>
+          <span>共 {fn.blocks.length} 个基本块 · 蓝色为 True/顺序边 · 琥珀色虚线为回边/False 边</span>
         </span>
       </div>
       <div className="overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-2">
@@ -872,7 +1135,6 @@ const CFGVisualizer: React.FC<{ fn: IRFunction; activeBlock: string | null }> = 
             </marker>
           </defs>
 
-          {/* Edges */}
           {fn.blocks.map((b) => {
             const fromPos = layout.positions.get(b.label);
             if (!fromPos) return null;
@@ -923,7 +1185,6 @@ const CFGVisualizer: React.FC<{ fn: IRFunction; activeBlock: string | null }> = 
             });
           })}
 
-          {/* Basic Block Nodes */}
           {fn.blocks.map((b) => {
             const pos = layout.positions.get(b.label);
             if (!pos) return null;

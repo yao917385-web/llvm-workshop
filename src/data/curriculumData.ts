@@ -3,6 +3,7 @@ import {
   PhaseCapabilityGroup,
   PipelineStageDetail,
   SandboxPreset,
+  TargetDeepDiveTopic,
   TargetGuideStep,
 } from '../types/llvm';
 
@@ -855,3 +856,422 @@ export const SANDBOX_PRESETS: SandboxPreset[] = [
       '你可以直接在左侧编辑任意合法 LLVM IR（包括 add/sub/mul/shl/icmp/br/phi/alloca/load/store），点击单步调试实时查看每个基本块的执行与 Phi 来源解析！',
   },
 ];
+
+export const TARGET_DEEP_DIVE_TOPICS: TargetDeepDiveTopic[] = [
+  {
+    id: 'builtin-intrinsic',
+    indexLabel: '01',
+    title: '添加 Builtin 与 Intrinsic 全链路贯通',
+    subtitle: '打通 Clang C 源码内建函数 → LLVM IR Intrinsic → 后端指令生成',
+    phaseTag: '前端 Clang → IR → 后端 ISel',
+    overview:
+      '硬件专用指令（如点积、硬件 CRC、GPU Warp Shuffle 或矩阵乘加）无法直接用标准 C 算术表达。标准工程路径是：在 Clang 注册 Builtin 函数供用户源码调用，在 LLVM 声明 Target Intrinsic 保留高层语义穿过中端优化，最后在 SelectionDAG/GlobalISel 中映射为单条目标机器指令。',
+    architectureFlow: [
+      {
+        step: '1. Clang Builtin 声明',
+        component: 'clang/include/clang/Basic/BuiltinsToyArch.def',
+        detail: '通过 BUILTIN(__builtin_toy_mac, "iiii", "nc") 注册函数名、参数签名与纯函数(const/nothrow)属性。',
+      },
+      {
+        step: '2. Clang CodeGen 降级',
+        component: 'clang/lib/CodeGen/CGBuiltin.cpp',
+        detail: '在 EmitTargetBuiltinExpr() 中拦截 Builtin ID，调用 CGM.getIntrinsic(Intrinsic::toy_mac) 发射 IR Call。',
+      },
+      {
+        step: '3. LLVM Intrinsic 定义',
+        component: 'llvm/include/llvm/IR/IntrinsicsToyArch.td',
+        detail: '使用 DefaultAttrsIntrinsic 定义参数类型与内存副作用属性（IntrNoMem 表示纯计算，IntrReadMem/IntrWriteMem 控制是否带 Chain 边）。',
+      },
+      {
+        step: '4. 后端指令匹配或展开',
+        component: 'ToyArchInstrInfo.td / ToyArchISelLowering.cpp',
+        detail: '纯计算型 Intrinsic（ISD::INTRINSIC_WO_CHAIN）可直接在 .td 用 Pat 匹配；带内存/状态副作用的（INTRINSIC_W_CHAIN / VOID）在 LowerOperation 手工处理 Chain 依赖。',
+      },
+    ],
+    keyRulesAndPitfalls: [
+      {
+        title: '区分 INTRINSIC_WO_CHAIN 与 INTRINSIC_W_CHAIN',
+        description:
+          '如果在 Intrinsics*.td 中声明了 IntrNoMem，SelectionDAG 会生成 INTRINSIC_WO_CHAIN（无 Chain 控制流输入）；一旦未标 IntrNoMem，就会生成带 Chain 的节点，若在 .td 中按无 Chain 的方式写 Pat 会静默匹配失败！',
+        severity: 'critical',
+      },
+      {
+        title: '利用 Intrinsics*.td 的 Commutative / Speculatable 属性',
+        description:
+          '给纯计算 Intrinsic 加上 [IntrNoMem, IntrSpeculatable]，中端 LICM 与 GVN 才能安全把它外提出循环或消除重复调用，否则中端会把它当作未知外部函数调用保守跳过优化。',
+        severity: 'tip',
+      },
+    ],
+    codeTabs: [
+      {
+        label: 'IntrinsicsToyArch.td',
+        filePath: 'llvm/include/llvm/IR/IntrinsicsToyArch.td',
+        code: `let TargetPrefix = "toyarch" in {\n  // 1. 纯计算 Intrinsic：乘累加 (a * b + c)，无内存副作用 (INTRINSIC_WO_CHAIN)\n  def int_toyarch_mac : DefaultAttrsIntrinsic<\n      [llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty],\n      [IntrNoMem, IntrSpeculatable]>,\n      ClangBuiltin<"__builtin_toy_mac">; // 若签名简单可直接由 Clang 自动映射\n\n  // 2. 带副作用硬件屏障/DMA Intrinsic (INTRINSIC_VOID)\n  def int_toyarch_barrier : Intrinsic<[], [llvm_i32_ty], [IntrConvergent, IntrNoSync]>;\n}`,
+      },
+      {
+        label: 'Clang CGBuiltin.cpp',
+        filePath: 'clang/lib/CodeGen/TargetBuiltins/ToyArch.cpp',
+        code: `Value *CodeGenFunction::EmitToyArchBuiltinExpr(unsigned BuiltinID, const CallExpr *E) {\n  switch (BuiltinID) {\n  case ToyArch::BI__builtin_toy_mac: {\n    Value *A = EmitScalarExpr(E->getArg(0));\n    Value *B = EmitScalarExpr(E->getArg(1));\n    Value *C = EmitScalarExpr(E->getArg(2));\n    Function *F = CGM.getIntrinsic(Intrinsic::toyarch_mac);\n    return Builder.CreateCall(F, {A, B, C});\n  }\n  default: return nullptr;\n  }\n}`,
+      },
+      {
+        label: 'InstrInfo.td 后端匹配',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchInstrInfo.td',
+        code: `// 直接用 TableGen Pattern 匹配纯计算 Intrinsic\ndef MAC : FormatR4<0b1111011, (outs GPR:$rd), (ins GPR:$rs1, GPR:$rs2, GPR:$rs3),\n  "mac\\t$rd, $rs1, $rs2, $rs3",\n  [(set GPR:$rd, (int_toyarch_mac GPR:$rs1, GPR:$rs2, GPR:$rs3))]>;\n\n// 若是带 Chain 的 Intrinsic，在 ToyArchISelLowering.cpp 中处理：\n// case ISD::INTRINSIC_VOID: return lowerToyBarrier(Op, DAG);`,
+      },
+    ],
+  },
+  {
+    id: 'custom-type-datalayout',
+    indexLabel: '02',
+    title: '自定义数据类型与 DataLayout 深度设计',
+    subtitle: '扩展 TargetExtType / MVT / EVT，以及 DataLayout 每一位字段的精确契约',
+    phaseTag: 'IR 类型系统 → SelectionDAG 合法化',
+    overview:
+      '当目标硬件拥有非传统类型（例如 Matrix Tile 寄存器、不透明硬件句柄、bfloat16 或非 8 幂次整数 i24/i48）时，需决定是在 IR 层引入 TargetExtType，还是在后端扩展 MVT（MachineValueType）枚举，并确保 DataLayout 与硬件内存布局严丝合缝。',
+    architectureFlow: [
+      {
+        step: '1. IR 层不透明扩展类型',
+        component: 'llvm::TargetExtType (如 target("spirv.Image") / target("riscv.vector"))',
+        detail: '现代 LLVM 推荐用 TargetExtType 表达无法被通用优化器拆解的硬件状态/矩阵块，可配置 HasZeroInit、CanBeGlobal 等属性。',
+      },
+      {
+        step: '2. 后端 MVT 与 ValueTypes.td',
+        component: 'llvm/include/llvm/CodeGenTypes/MachineValueType.h & ValueTypes.td',
+        detail: 'MVT 是枚举（如 MVT::i32、MVT::nxv4i32 可伸缩向量、MVT::bf16）。若需真正进入寄存器和指令选择，必须在两处同步新增 MVT 枚举值及位宽定义。',
+      },
+      {
+        step: '3. EVT 扩展类型桥接',
+        component: 'llvm::EVT (Extended Value Type)',
+        detail: 'IR 中可能出现 MVT 未收录的任意位宽（如 i24、i128），EVT 可封装任意 LLVM Type，并在 Type Legalization 阶段被拆分/提升为合法 MVT。',
+      },
+      {
+        step: '4. DataLayout 内存契约',
+        component: 'TargetMachine::createDataLayout()',
+        detail: '告知 Clang、GEP、SROA、Vectorize 与后端堆栈：大小端、指针位宽、多地址空间大小以及各类型 ABI 对齐规则。',
+      },
+    ],
+    keyRulesAndPitfalls: [
+      {
+        title: 'DataLayout 字符串必须前后端完全一致',
+        description:
+          '例如 "e-m:e-p:64:64-p3:32:32-i64:64-n32:64-S128"：e 表示小端；m:e 为 ELF 符号修饰；p:64:64 表示默认 AS(0) 指针 64 位且 64 位对齐；p3:32:32 表示 GPU Shared Mem AS(3) 指针仅 32 位；n32:64 表示原生整数寄存器支持 32/64 位（决定 InstCombine 是否合并运算）；S128 表示栈 16 字节对齐。',
+        severity: 'critical',
+      },
+      {
+        title: '慎改 MachineValueType.h，优先评估组合向量或 TargetExtType',
+        description:
+          '修改 MVT 会触发全局 CodeGen 大量 switch 补全及 TableGen 类型推理；如果是矩阵块/专用寄存器状态，使用 TargetExtType + Intrinsic 并在 TargetLowering::getRegisterTypeForCallingConv() 映射最稳妥。',
+        severity: 'tip',
+      },
+    ],
+    codeTabs: [
+      {
+        label: 'DataLayout 完整拆解',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchTargetMachine.cpp',
+        code: `// 典型异构/GPU/CPU DataLayout 规范解读：\nstatic std::string computeDataLayout(const Triple &TT) {\n  // e        : 小端序 (Little-Endian, 大端为 E)\n  // m:e      : ELF 符号修饰规则 (Mach-O 为 m:o)\n  // p:64:64  : addrspace(0) 指针占 64bit, ABI对齐 64bit\n  // p3:32:32 : GPU Shared Memory addrspace(3) 指针占 32bit\n  // i64:64   : 64位整数按 64bit 对齐\n  // v128:128 : 128位向量按 128bit 对齐\n  // n32:64   : 原生标量整数宽度为 32bit 与 64bit (影响 LSR 与 InstCombine)\n  // S128     : 栈帧必须保持 128bit (16字节) 对齐\n  return "e-m:e-p:64:64-p3:32:32-i64:64-v128:128-n32:64-S128";\n}`,
+      },
+      {
+        label: 'ValueTypes.td 新增类型',
+        filePath: 'llvm/include/llvm/CodeGen/ValueTypes.td',
+        code: `// 若需添加自定义 256-bit 矩阵瓦片类型 (配合 MachineValueType.h 修改):\ndef tile256 : ValueType<256, 255>; // 仅示例：Size=256 bits, EnumVal=255\n\n// 更现代的方案：在 IR 层使用 TargetExtType，无需改全局 MVT：\n// %mat = call target("toy.tile", 16, 16) @llvm.toy.zero_tile()`,
+      },
+    ],
+  },
+  {
+    id: 'regclass-type-mapping',
+    indexLabel: '03',
+    title: '寄存器类 (RegisterClass) 与类型 (MVT) 映射机制',
+    subtitle: '深入 addRegisterClass、computeRegisterProperties 与子寄存器拆分原理',
+    phaseTag: '后端初始化 · Type Legalizer',
+    overview:
+      'LLVM 后端如何知道 i32 放进 GPR、f32 放进 FPR、i64 在 32 位机器上需要拆成两条 i32 指令？核心就在于 TargetLowering 构造时注册的 addRegisterClass(MVT, RegClass) 映射表以及随之调用的 computeRegisterProperties()。',
+    architectureFlow: [
+      {
+        step: '1. RegisterClass 绑定 MVT 列表',
+        component: 'ToyArchRegisterInfo.td',
+        detail: 'def GPR : RegisterClass<"ToyArch", [i32], 32, ...> 中的 [i32] 声明了该物理寄存器组原生可容纳的机器类型与 Spill 栈槽大小(32bit)。',
+      },
+      {
+        step: '2. SubRegIndex 建模高低半部分',
+        component: 'RegisterWithSubRegs / SubRegIndex',
+        detail: '如 64 位寄存器 D0 由两个 32 位浮点寄存器 S0/S1 组成，或 x86 EAX/AX/AL 重叠。通过 SubRegIndices + CoveredBySubRegs 告诉 RegAlloc 它们的物理冲突关系！',
+      },
+      {
+        step: '3. 注册合法类与计算类型动作',
+        component: 'TargetLoweringBase::addRegisterClass + computeRegisterProperties',
+        detail: 'addRegisterClass(MVT::i32, &ToyArch::GPRRegClass) 将 i32 标为 TypeLegal；未注册的类型由 computeRegisterProperties 自动推导为 TypePromoteInteger (如 i8->i32) 或 TypeExpandInteger (如 i64->2xi32)。',
+      },
+      {
+        step: '4. 寄存器约束交叉与超类选择',
+        component: 'getLargestLegalSuperClass / getMinimalPhysRegClass',
+        detail: 'RegAllocGreedy 分配物理寄存器时允许把窄类（如 GPRNoX0）放宽到合法超类（GPR）以减少 Spill，而指令编码约束则保留在 MachineOperand 的 RegClass 中。',
+      },
+    ],
+    keyRulesAndPitfalls: [
+      {
+        title: '漏掉 computeRegisterProperties() 会导致 ISel 崩溃',
+        description:
+          '在 TargetLowering 构造函数末尾必须调用 computeRegisterProperties(TRI)。否则所有未显式调用 addRegisterClass 的类型（如 i1、i8、i16）的 TransformType 映射表为空，SelectionDAG 直接断言失败。',
+        severity: 'critical',
+      },
+      {
+        title: '对齐位宽与溢出槽大小 (RegClass Alignment)',
+        description:
+          'RegisterClass 第三个参数（如 32 或 64）决定了 Spill 到栈上时 MachineFrameInfo 分配的对齐和大小；若 GPU VGPR 按 32-bit 存但误写成 64，会导致大量无效栈空间浪费。',
+        severity: 'tip',
+      },
+    ],
+    codeTabs: [
+      {
+        label: 'SubReg 与 RegisterClass',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchRegisterInfo.td',
+        code: `// 子寄存器索引：用于 64-bit 寄存器拆分为两个 32-bit 子寄存器\ndef sub_lo : SubRegIndex<32>;\ndef sub_hi : SubRegIndex<32, 32>;\n\nlet SubRegIndices = [sub_lo, sub_hi], CoveredBySubRegs = 1 in {\n  def D0 : RegisterWithSubRegs<"d0", [F0, F1]>;\n}\n\n// 声明寄存器类及其支持的 MVT 类型集合与 Spill 对齐\ndef GPR32 : RegisterClass<"ToyArch", [i32], 32, (add (sequence "X%u", 10, 17), X5, X6, X7)>;\ndef FPR64 : RegisterClass<"ToyArch", [f64, i64], 64, (add D0)>;`,
+      },
+      {
+        label: 'TargetLowering 类型映射',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchISelLowering.cpp',
+        code: `ToyArchTargetLowering::ToyArchTargetLowering(const TargetMachine &TM, const ToyArchSubtarget &STI)\n    : TargetLowering(TM), Subtarget(STI) {\n  // 1. 告知后端 i32 合法，物理载体是 GPR32\n  addRegisterClass(MVT::i32, &ToyArch::GPR32RegClass);\n  if (STI.hasFPU())\n    addRegisterClass(MVT::f64, &ToyArch::FPR64RegClass);\n\n  // 2. 自动推导其余所有类型的合法化策略：\n  //    i1/i8/i16 -> Promote 为 i32; i64 -> Expand 为一对 i32\n  computeRegisterProperties(STI.getRegisterInfo());\n\n  // 3. 配置布尔值扩展规则 (ZeroOrOneBooleanContent vs UndefinedBooleanContent)\n  setBooleanContents(ZeroOrOneBooleanContent);\n}`,
+      },
+    ],
+  },
+  {
+    id: 'isel-callingconv',
+    indexLabel: '04',
+    title: '指令 ISel 实现与完整函数调用 (CallingConv)',
+    subtitle: 'ComplexPattern 寻址匹配、参数传递 (LowerCall) 与堆栈平衡全流程',
+    phaseTag: '后端核心 · SelectionDAGISel',
+    overview:
+      '后端不仅要把加减法选成机器指令，还要处理复杂的基址+偏移访存模式（ComplexPattern）以及跨函数 ABI 调用契约：Caller 如何在 Call 前把参数放入寄存器/栈帧、保护 Caller-saved 寄存器，以及 Callee 如何从约定位置接住参数。',
+    architectureFlow: [
+      {
+        step: '1. ComplexPattern 与寻址折叠',
+        component: 'SelectAddr(SDValue Addr, SDValue &Base, SDValue &Offset)',
+        detail: '在 ISelDAGToDAG 中识别 (add ptr, simm12) 或 FrameIndex，把两条指令（地址加法 + 访存）直接折叠为单条 LW rd, imm(rs1)。',
+      },
+      {
+        step: '2. LowerFormalArguments (Callee 收参)',
+        component: 'CCState::AnalyzeFormalArguments + LiveIn',
+        detail: '按 CallingConv.td 分配参数位置：若在寄存器中（如 a0），通过 MF.addLiveIn + DAG.getCopyFromReg 取值；若在栈上，则创建 FixedStack FrameIndex 并发射 Load。',
+      },
+      {
+        step: '3. LowerCall (Caller 传参)',
+        component: 'CALLSEQ_START -> CopyToReg -> CALL -> CALLSEQ_END',
+        detail: '用 CALLSEQ_START 声明栈参数区大小，依次生成 Store（栈参数）与 CopyToReg（寄存器参数 + Glue 串行链），发射目标 CALL 后用 CALLSEQ_END 回收栈区并读取返回值 CopyFromReg。',
+      },
+      {
+        step: '4. 可变参数 (VarArgs) 与大结构体 (ByVal/SRet)',
+        component: 'ISD::VASTART / CCValAssign',
+        detail: '通过 Flags.isByVal() 触发 memcpy 栈拷贝，Flags.isSRet() 将返回值隐藏指针作为第一个隐式寄存器参数传递。',
+      },
+    ],
+    keyRulesAndPitfalls: [
+      {
+        title: 'CALLSEQ_START 与 CALLSEQ_END 必须严格配对且传递 Chain/Glue',
+        description:
+          'FrameLowering 依靠成对的 ADJCALLSTACKDOWN / ADJCALLSTACKUP 伪指令计算调用前后动态栈调整量；若未正确链接 Glue 链，寄存器分配前指令调度可能把传参 CopyToReg 移到栈帧调整之外。',
+        severity: 'critical',
+      },
+      {
+        title: 'RegMask 决定 Caller-saved 寄存器生死',
+        description:
+          '发射 CALL 节点时必须附带 RegisterMask（由 TRI::getCallPreservedMask 返回），告诉寄存器分配器：除 Callee-saved 之外的所有寄存器在函数调用后都会被破坏，必须提前溢出或移至 s0-s11！',
+        severity: 'tip',
+      },
+    ],
+    codeTabs: [
+      {
+        label: 'ComplexPattern 寻址',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchISelDAGToDAG.cpp',
+        code: `bool ToyArchDAGToDAGISel::SelectAddr(SDValue Addr, SDValue &Base, SDValue &Offset) {\n  // 1. 如果是栈槽 FrameIndex，直接折叠为 Base=FI, Offset=0\n  if (auto *FIN = dyn_cast<FrameIndexSDNode>(Addr)) {\n    Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);\n    Offset = CurDAG->getTargetConstant(0, SDLoc(Addr), MVT::i32);\n    return true;\n  }\n  // 2. 如果是 (add Ptr, Const12)，折叠为 Offset=Const12\n  if (Addr.getOpcode() == ISD::ADD) {\n    if (auto *CN = dyn_cast<ConstantSDNode>(Addr.getOperand(1))) {\n      if (isInt<12>(CN->getSExtValue())) {\n        Base = Addr.getOperand(0);\n        Offset = CurDAG->getTargetConstant(CN->getSExtValue(), SDLoc(Addr), MVT::i32);\n        return true;\n      }\n    }\n  }\n  Base = Addr;\n  Offset = CurDAG->getTargetConstant(0, SDLoc(Addr), MVT::i32);\n  return true;\n}`,
+      },
+      {
+        label: 'LowerCall 核心实现',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchISelLowering.cpp',
+        code: `SDValue ToyArchTargetLowering::LowerCall(CallLoweringInfo &CLI, SmallVectorImpl<SDValue> &InVals) const {\n  SelectionDAG &DAG = CLI.DAG;\n  SDLoc &DL = CLI.DL;\n  CCState CCInfo(CLI.CallConv, CLI.IsVarArg, DAG.getMachineFunction(), ArgLocs, *DAG.getContext());\n  CCInfo.AnalyzeCallOperands(CLI.Outs, CC_ToyArch);\n\n  unsigned NumBytes = CCInfo.getStackSize();\n  SDValue Chain = DAG.getCALLSEQ_START(CLI.Chain, NumBytes, 0, DL);\n  SDValue InGlue;\n  SmallVector<std::pair<unsigned, SDValue>, 8> RegsToPass;\n  for (unsigned i = 0; i < ArgLocs.size(); ++i) {\n    if (ArgLocs[i].isRegLoc())\n      RegsToPass.push_back({ArgLocs[i].getLocReg(), CLI.OutVals[i]});\n    else /* 生成 StackPtr + Offset 的 Store */;\n  }\n  for (auto &[Reg, Val] : RegsToPass) {\n    Chain = DAG.getCopyToReg(Chain, DL, Reg, Val, InGlue);\n    InGlue = Chain.getValue(1);\n  }\n  // 附带 RegMask 通知 RegAlloc 哪些寄存器会在调用中被踩掉\n  const uint32_t *Mask = STI.getRegisterInfo()->getCallPreservedMask(DAG.getMachineFunction(), CLI.CallConv);\n  SDValue Ops[] = {Chain, Callee, DAG.getRegisterMask(Mask), InGlue};\n  Chain = DAG.getNode(ToyArchISD::CALL, DL, DAG.getVTList(MVT::Other, MVT::Glue), Ops);\n  Chain = DAG.getCALLSEQ_END(Chain, NumBytes, 0, Chain.getValue(1), DL);\n  return LowerCallResult(Chain, Chain.getValue(1), CLI, InVals);\n}`,
+      },
+    ],
+  },
+  {
+    id: 'sched-model-hazards',
+    indexLabel: '05',
+    title: '调度模型 (MCSchedModel)、调度 Pass 与流水线冒险',
+    subtitle: '微架构资源建模、自定义 MachineSchedStrategy 与硬件冒险 (Hazard) 消解',
+    phaseTag: 'Pre-RA & Post-RA 调度 · 微架构流水线',
+    overview:
+      '现代编译器调度分为两个阶段：寄存器分配前的 MachineScheduler（兼顾隐藏延迟与抑制寄存器压力）与分配后的 PostRAScheduler（处理真实物理寄存器冲突与硬件冒险）。一个合格的 Target 需要用 TableGen 构建准确的 MCSchedModel，并在缺乏硬件互锁（Interlock）时实现 HazardRecognizer 插入气泡或重排指令。',
+    architectureFlow: [
+      {
+        step: '1. MCSchedModel 微架构描述',
+        component: 'ToyArchSchedule.td (ProcResource / SchedWriteRes)',
+        detail: '声明 IssueWidth（单周期发射数）、MicroOpBufferSize（0=按序发射 In-Order，>0=乱序发射 ROB 大小）、功能单元资源 (ALU/LSU/FPU) 与各指令读写延迟及旁路前递 (ReadAdvance)。',
+      },
+      {
+        step: '2. 构建调度 DAG (SUnit & SDep)',
+        component: 'ScheduleDAGInstrs::buildSchedGraph',
+        detail: '将基本块内每条 MachineInstr 包装为 SUnit，建立四类依赖边：Data (RAW)、Anti (WAR)、Output (WAW) 以及 Order (内存/控制屏障)，并标注边延迟 Latency。',
+      },
+      {
+        step: '3. 编写自定义调度策略 (MachineSchedStrategy)',
+        component: 'TargetPassConfig::createMachineScheduler',
+        detail: '继承 GenericScheduler 或 MachineSchedStrategy，覆写 tryCandidate() 实现自定义打分（如：GPU 优先控制 VGPR 压力高于 ILP；VLIW 打包器优先填满长指令字槽位）。',
+      },
+      {
+        step: '4. 流水线冒险识别与 NOP 插入',
+        component: 'ScoreboardHazardRecognizer / PostRAScheduler',
+        detail: '在 TargetInstrInfo::CreateTargetPostRAHazardRecognizer 中构建冒险识别器：检测结构冒险（端口拥挤）与数据冒险（Load-Use 延迟）。若硬件无自动 Stall 互锁，返回 NoopHazard 强制插入 NOP！',
+      },
+    ],
+    keyRulesAndPitfalls: [
+      {
+        title: 'In-Order CPU 必须将 MicroOpBufferSize 设为 0',
+        description:
+          'MicroOpBufferSize = 0 时，GenericScheduler 会严格把发射端口占用当作硬约束进行周期精确模拟；若误设为 > 0（乱序 CPU 模式），调度器会假设硬件重排序缓冲能吸收结构冒险而不再避开功能单元冲突！',
+        severity: 'critical',
+      },
+      {
+        title: '无硬件互锁芯片的 Post-RA 强制插 NOP',
+        description:
+          '对于早期 RISC、DSP 或部分定制 AI 协处理器，如果 Load 需要 3 个周期才写回且硬件不会自动停顿，必须开启 PostRAScheduler 并在 HazardRecognizer::getHazardType() 中对未满足 Scoreboard 的指令返回 NoopHazard，由 PostRAInsertNOOPs 自动补足空指令。',
+        severity: 'tip',
+      },
+    ],
+    codeTabs: [
+      {
+        label: 'MCSchedModel (.td)',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchSchedule.td',
+        code: `def ToyArchModel : SchedMachineModel {\n  let IssueWidth = 2;          // 双发射超标量\n  let MicroOpBufferSize = 0;   // 0 表示按序 (In-Order) 流水线\n  let LoadLatency = 3;         // Load 到 Use 默认 3 周期延迟\n  let CompleteModel = 0;       // 未显式绑定的指令使用默认调度类\n}\n\nlet SchedModel = ToyArchModel in {\n  def UnitALU : ProcResource<2>; // 2 个整数 ALU\n  def UnitLSU : ProcResource<1>; // 1 个访存单元 (结构资源约束)\n\n  def WriteALU : SchedWriteRes<[UnitALU]> { let Latency = 1; }\n  def WriteLoad : SchedWriteRes<[UnitLSU]> { let Latency = 3; }\n  // 旁路前递：第二周期即可从 ALU 旁路拿到结果，延迟减 1\n  def ReadALU : SchedReadAdvance<1, [WriteALU]>;\n\n  def : InstRW<[WriteALU], (instregex "^(ADD|SUB|ADDI)$")>;\n  def : InstRW<[WriteLoad], (instrs LW)>;\n}`,
+      },
+      {
+        label: '自定义调度 Pass 适配',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchMachineScheduler.cpp',
+        code: `class ToyArchSchedStrategy : public GenericScheduler {\npublic:\n  ToyArchSchedStrategy(const MachineSchedContext *C) : GenericScheduler(C) {}\nprotected:\n  bool tryCandidate(SchedCandidate &Cand, SchedCandidate &TryCand, SchedBoundary *Zone) const override {\n    // 自定义启发式：在寄存器压力超过阈值时，优先调度能释放虚拟寄存器的指令\n    if (DAG->getRegPressure().Excess.size() > 0) {\n      if (TryCand.RPDelta.Excess.getUnitInc() < Cand.RPDelta.Excess.getUnitInc())\n        return true;\n    }\n    return GenericScheduler::tryCandidate(Cand, TryCand, Zone);\n  }\n};\n\n// 在 ToyArchTargetMachine.cpp PassConfig 中注册：\nScheduleDAGInstrs *ToyArchPassConfig::createMachineScheduler(MachineSchedContext *C) const {\n  return new ScheduleDAGMILive(C, std::make_unique<ToyArchSchedStrategy>(C));\n}`,
+      },
+      {
+        label: '流水线冒险识别器',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchHazardRecognizer.cpp',
+        code: `class ToyArchHazardRecognizer : public ScoreboardHazardRecognizer {\n  unsigned LoadCooldown = 0;\npublic:\n  HazardType getHazardType(SUnit *SU, int Stalls) override {\n    const MachineInstr *MI = SU->getInstr();\n    // 数据冒险：上一条为 Load 且当前指令读取其目的寄存器而冷却未满\n    if (LoadCooldown > 0 && usesLastLoadedReg(MI))\n      return NoopHazard; // 触发硬件无互锁下的 NOP 插入或换指令重排\n    return ScoreboardHazardRecognizer::getHazardType(SU, Stalls);\n  }\n  void EmitInstruction(SUnit *SU) override {\n    LoadCooldown = SU->getInstr()->mayLoad() ? 2 : (LoadCooldown ? LoadCooldown - 1 : 0);\n    ScoreboardHazardRecognizer::EmitInstruction(SU);\n  }\n};`,
+      },
+    ],
+  },
+  {
+    id: 'pseudo-instructions',
+    indexLabel: '06',
+    title: '伪指令 (Pseudo Instruction) 定义、映射与展开时机',
+    subtitle: '区分 Pre-RA 自定义插入器 (Multi-BB) 与 Post-RA 单块展开的正确选型',
+    phaseTag: 'TableGen Pseudo → Pre-RA / Post-RA 展开',
+    overview:
+      '许多逻辑操作在指令选择阶段无法直接写成单条硬件指令（例如：32 位大立即数拆分为 LUI+ADDI、函数调用栈帧预留 ADJCALLSTACK、或带分支循环的原子 CAS）。LLVM 使用 Pseudo 指令作为过渡桥梁，并在恰当阶段展开为真实机器指令序列。',
+    architectureFlow: [
+      {
+        step: '1. TableGen 声明 Pseudo 属性',
+        component: 'ToyArchInstrInfo.td (isPseudo = 1, isCodeGenOnly = 1)',
+        detail: '不生成二进制编码与汇编文本格式，仅参与指令选择、寄存器分配或栈帧管理。',
+      },
+      {
+        step: '2. 路线 A：Pre-RA 展开 (EmitInstrWithCustomInserter)',
+        component: 'usesCustomInserter = 1 -> TargetLowering::EmitInstrWithCustomInserter',
+        detail: '适用场景：展开后需要新增基本块与条件跳转分支（例如原子比较交换 Loop、条件 Select 转为分支）。因为 RegAlloc 尚未运行，可自由使用虚拟寄存器与构建 Phi！',
+      },
+      {
+        step: '3. 路线 B：Post-RA 展开 (expandPostRAPseudo)',
+        component: 'TargetInstrInfo::expandPostRAPseudo(MachineInstr &MI)',
+        detail: '适用场景：只需在同一基本块内拆成多条固定物理寄存器指令（如 LI32 rd, imm -> LUI rd, %hi + ADDI rd, rd, %lo；或 PseudoRET -> JALR zero, ra, 0）。此时物理寄存器已分配完毕。',
+      },
+      {
+        step: '4. 维护 Kill 标志与调试位置 DebugLoc',
+        component: 'BuildMI(..., DL, ...).addReg(Reg, getKillRegState(...))',
+        detail: '展开后必须继承原 Pseudo 的 DebugLoc 与 MemOperands，并调用 MI.eraseFromParent() 删掉原伪指令节点，否则触发 -verify-machineinstrs 报错。',
+      },
+    ],
+    keyRulesAndPitfalls: [
+      {
+        title: '绝对不要在 expandPostRAPseudo 中创建新的 BasicBlock',
+        description:
+          'Post-RA 阶段 LiveIntervals 与 CFG 分析基本固化，若需要插入循环或条件分支块（比如展开原子 Compare-And-Swap 或软除法循环），必须设置 usesCustomInserter = 1 并在 ISel 之后的 EmitInstrWithCustomInserter 中展开！',
+        severity: 'critical',
+      },
+      {
+        title: '别忘了在 Post-RA 展开时保留隐式定义/使用 (Implicit Ops)',
+        description:
+          '例如展开 PseudoRET 时，返回值寄存器（a0）往往作为隐式操作数挂在 PseudoRET 上防止死代码消除把返回值算子删掉，展开为真实 RET/JALR 时需确保活性不丢失。',
+        severity: 'tip',
+      },
+    ],
+    codeTabs: [
+      {
+        label: 'TableGen 伪指令定义',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchInstrInfo.td',
+        code: `// 1. 同一块内 Post-RA 展开：大立即数加载 LI32\nlet isPseudo = 1, isCodeGenOnly = 1, isAsCheapAsAMove = 1 in\ndef PseudoLI32 : InstToy<(outs GPR:$rd), (ins i32imm:$imm), "",\n  [(set GPR:$rd, imm:$imm)]>;\n\n// 2. 需要新建控制流块的 Pre-RA 展开：条件 Select\nlet usesCustomInserter = 1, isPseudo = 1 in\ndef PseudoSelect : InstToy<(outs GPR:$dst), (ins GPR:$cond, GPR:$t, GPR:$f), "",\n  [(set GPR:$dst, (select GPR:$cond, GPR:$t, GPR:$f))]>;`,
+      },
+      {
+        label: 'Post-RA 与 Pre-RA 展开实现',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchInstrInfo.cpp',
+        code: `// 路线 B：Post-RA 在当前块展开 PseudoLI32 -> LUI + ADDI\nbool ToyArchInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {\n  if (MI.getOpcode() != ToyArch::PseudoLI32) return false;\n  MachineBasicBlock &MBB = *MI.getParent();\n  DebugLoc DL = MI.getDebugLoc();\n  Register Dst = MI.getOperand(0).getReg();\n  int64_t Imm = MI.getOperand(1).getImm();\n  int64_t Hi20 = (Imm + 0x800) >> 12;\n  int64_t Lo12 = SignExtend64<12>(Imm);\n\n  BuildMI(MBB, MI, DL, get(ToyArch::LUI), Dst).addImm(Hi20);\n  BuildMI(MBB, MI, DL, get(ToyArch::ADDI), Dst).addReg(Dst).addImm(Lo12);\n  MI.eraseFromParent();\n  return true;\n}\n\n// 路线 A：在 ToyArchTargetLowering::EmitInstrWithCustomInserter 展开 PseudoSelect\n// 可安全创建 SinkBB / FalseBB 并插入 PHI 指令！`,
+      },
+    ],
+  },
+  {
+    id: 'dag-combine-pitfalls',
+    indexLabel: '07',
+    title: '指令 Combine 机制、自定义融合与死循环陷阱',
+    subtitle: '深入 PerformDAGCombine、全局阶段门控 (Before/After Legalize) 与工作表防震荡',
+    phaseTag: 'SelectionDAGCombiner · InstCombine',
+    overview:
+      'DAGCombiner 会在 SelectionDAG 生命周期的不同阶段运行多轮（Initial -> AfterLegalizeTypes -> AfterLegalizeVectorOps -> AfterLegalizeDAG），负责将多条节点融合为硬件专用指令（如 FMA 乘加融合、位域提取 BEXTR、Load 合并）。编写自定义 Combine 极易踩中阶段错配与死循环陷阱。',
+    architectureFlow: [
+      {
+        step: '1. 声明需要拦截的 ISD Opcode',
+        component: 'TargetLowering::setTargetDAGCombine(ISD::ADD / ISD::SHL / ...)',
+        detail: '只有在此显式注册的节点类型（包括 TargetISD 自定义节点），DAGCombiner 才会回调你的 PerformDAGCombine()。',
+      },
+      {
+        step: '2. 检查 Combiner 当前所处阶段',
+        component: 'DAGCombinerInfo::isBeforeLegalize() / isCalledByLegalizer()',
+        detail: '非常关键！若在类型合法化前把 i64 合成特定节点，可能干扰 TypeLegalizer；若在 AfterLegalizeDAG 阶段生成了非法类型的节点，会直接触发 "Do not know how to legalize" 崩溃！',
+      },
+      {
+        step: '3. 构造新节点并正确通知 Worklist',
+        component: 'DCI.CombineTo(N, NewVal) vs 直接 return NewVal',
+        detail: '返回非空 SDValue 时，DAGCombiner 自动用其替换 N 并把 N 的使用者重新入队；若替换多返回值节点（如带 Chain 的 Load），必须用 DCI.CombineTo(N, {Val, Chain})。',
+      },
+      {
+        step: '4. 避免 Combine 震荡死循环',
+        component: '单调规范化 (Canonicalization) 不变量',
+        detail: '如果通用 DAGCombiner 把 (sub x, (shl y, 1)) 改写，而你的 TargetCombine 又改回原状，工作表将无限循环直到超时或内存耗尽。',
+      },
+    ],
+    keyRulesAndPitfalls: [
+      {
+        title: '陷阱一：两条规则相互转换导致 Combine 死循环',
+        description:
+          '例如通用 Combiner 倾向把 mul x, 3 改为 (add (shl x, 1), x)，而你的 TargetCombine 又把 (add (shl x, 1), x) 改回目标节点或另一形式；务必检查 !DCI.isBeforeLegalize()（在通用合法化之后再做目标专属融合），并保证改写方向单调不可逆（如只向 TargetISD::SHLADD 专用节点收敛）。',
+        severity: 'critical',
+      },
+      {
+        title: '陷阱二：合并 Load/Store 时破坏 Memory Chain 或遗漏别名依赖',
+        description:
+          '将两个相邻 i32 Load 合并为一个 i64 Load 时，必须通过 Chain 依赖确保中间没有其它可能写该地址的 Store，合并后要用 DCI.CombineTo 更新所有旧节点的 Chain 输出，并用 DAG.makeEquivalentMemoryOrdering 维持内存序！',
+        severity: 'critical',
+      },
+      {
+        title: '陷阱三：多用 hasOneUse() 防止指令总数反而膨胀',
+        description:
+          '在把 (add (mul a, b), c) 融合成 FMA/MAC 前，如果 (mul a, b) 还有其它使用者（!MulNode.hasOneUse()），强行融合会保留原 mul 并额外多出一条 mac，反而增加指令与寄存器压力。',
+        severity: 'tip',
+      },
+    ],
+    codeTabs: [
+      {
+        label: 'PerformDAGCombine 模板',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchISelLowering.cpp',
+        code: `// 构造函数注册需要拦截的节点：\nsetTargetDAGCombine(ISD::ADD);\n\nSDValue ToyArchTargetLowering::PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const {\n  SelectionDAG &DAG = DCI.DAG;\n  switch (N->getOpcode()) {\n  case ISD::ADD: {\n    // 门控 1：等通用合法化完成后再融合成目标专用节点，防止被后续通用规则逆转导致死循环\n    if (DCI.isBeforeLegalize() || DCI.isCalledByLegalizer())\n      return SDValue();\n\n    SDValue LHS = N->getOperand(0), RHS = N->getOperand(1);\n    // 门控 2：检查 hasOneUse()，避免原乘法仍被保留造成指令膨胀\n    if (LHS.getOpcode() == ISD::MUL && LHS.hasOneUse()) {\n      EVT VT = N->getValueType(0);\n      if (VT == MVT::i32) {\n        return DAG.getNode(ToyArchISD::MAC, SDLoc(N), VT,\n                           LHS.getOperand(0), LHS.getOperand(1), RHS);\n      }\n    }\n    break;\n  }\n  }\n  return SDValue();\n}`,
+      },
+      {
+        label: '带 Chain 节点合并 (CombineTo)',
+        filePath: 'llvm/lib/Target/ToyArch/ToyArchISelLowering.cpp',
+        code: `// 合并带 Chain 的节点（例如 Load 合并）必须用 DCI.CombineTo 同步替换数据与 Chain！\nSDValue NewLoad = DAG.getLoad(MVT::i64, DL, Chain, BasePtr, MachinePointerInfo());\nDCI.CombineTo(LoadLo, NewLoVal, NewLoad.getValue(1));\nDCI.CombineTo(LoadHi, NewHiVal, NewLoad.getValue(1));\nreturn SDValue(N, 0); // 标记已由 CombineTo 处理`,
+      },
+    ],
+  },
+];
+

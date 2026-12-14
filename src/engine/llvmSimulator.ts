@@ -1,10 +1,13 @@
 import {
   DebuggerState,
   IRBasicBlock,
+  IRDiffLine,
   IRFunction,
   IRInstruction,
+  OptPresetFlag,
   PassExecutionLog,
   PassId,
+  PrintDumpOption,
   TargetTrack,
 } from '../types/llvm';
 
@@ -1613,15 +1616,197 @@ function runStructurizeCFG(input: IRFunction): { fn: IRFunction; changed: boolea
   };
 }
 
+function runSimplifyCFG(input: IRFunction): { fn: IRFunction; changed: boolean; actions: string[] } {
+  const fn = cloneFunction(input);
+  const actions: string[] = [];
+  let changed = false;
+
+  // Fold trivial single-entry phi nodes first
+  for (const b of fn.blocks) {
+    const kept: IRInstruction[] = [];
+    for (const inst of b.instructions) {
+      if (inst.opcode === 'phi' && inst.dest && inst.phiPairs && inst.phiPairs.length === 1) {
+        replaceUses(fn, inst.dest, inst.phiPairs[0].val);
+        actions.push(`简化单一入口 Phi：${inst.dest} 直接替换为 ${inst.phiPairs[0].val}`);
+        changed = true;
+        continue;
+      }
+      kept.push(inst);
+    }
+    b.instructions = kept;
+  }
+
+  // Merge block A -> B when A ends with unconditional br %B and B has only A as predecessor
+  let merged = true;
+  while (merged) {
+    merged = false;
+    rebuildCFG(fn.blocks);
+    for (let i = 0; i < fn.blocks.length; i++) {
+      const a = fn.blocks[i];
+      const last = a.instructions[a.instructions.length - 1];
+      if (!last || last.opcode !== 'br' || !last.brTarget) continue;
+      const targetLabel = last.brTarget;
+      if (targetLabel === a.label) continue;
+      const bIdx = fn.blocks.findIndex((blk) => blk.label === targetLabel);
+      if (bIdx <= 0) continue; // never merge into entry
+      const b = fn.blocks[bIdx];
+      if (b.predecessors.length === 1 && b.predecessors[0] === a.label) {
+        a.instructions.pop(); // remove unconditional branch
+        a.instructions.push(...b.instructions);
+        fn.blocks.splice(bIdx, 1);
+        // Update any phi labels referencing b.label -> a.label
+        for (const blk of fn.blocks) {
+          for (const inst of blk.instructions) {
+            if (inst.opcode === 'phi' && inst.phiPairs) {
+              let phiUpdated = false;
+              for (const p of inst.phiPairs) {
+                if (p.label === b.label) {
+                  p.label = a.label;
+                  phiUpdated = true;
+                }
+              }
+              if (phiUpdated && inst.dest) {
+                const incoming = inst.phiPairs.map((p) => `[ ${p.val}, %${p.label} ]`).join(', ');
+                inst.raw = `${inst.dest} = phi ${inst.type || 'i32'} ${incoming}`;
+              }
+            }
+          }
+        }
+        actions.push(`SimplifyCFG 合并基本块：将仅单前驱的 %${b.label} 合并入 %${a.label}`);
+        changed = true;
+        merged = true;
+        break;
+      }
+    }
+  }
+
+  rebuildCFG(fn.blocks);
+  return { fn, changed, actions: changed ? actions : ['当前控制流图已为最简基本块形态'] };
+}
+
+export function computeIRDiff(beforeText: string, afterText: string): IRDiffLine[] {
+  const a = beforeText.split('\n');
+  const b = afterText.split('\n');
+  const m = a.length;
+  const n = b.length;
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) dp[i][j] = 1 + dp[i + 1][j + 1];
+      else dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+
+  const result: IRDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      result.push({ kind: 'same', text: a[i], oldLine: i + 1, newLine: j + 1 });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      result.push({ kind: 'removed', text: a[i], oldLine: i + 1 });
+      i++;
+    } else {
+      result.push({ kind: 'added', text: b[j], newLine: j + 1 });
+      j++;
+    }
+  }
+  while (i < m) {
+    result.push({ kind: 'removed', text: a[i], oldLine: i + 1 });
+    i++;
+  }
+  while (j < n) {
+    result.push({ kind: 'added', text: b[j], newLine: j + 1 });
+    j++;
+  }
+  return result;
+}
+
 export const PASS_LABELS: Record<PassId, string> = {
   mem2reg: 'Mem2Reg (SSA 构造)',
   instcombine: 'InstCombine (代数化简)',
   sccp: 'SCCP (稀疏条件常量传播)',
   gvn: 'GVN (全局值编号)',
   licm: 'LICM (循环不变量外提)',
+  simplifycfg: 'SimplifyCFG (控制流合并)',
   dce: 'DCE (死代码消除)',
   'structurize-cfg': 'Divergence + StructurizeCFG (GPU)',
 };
+
+export const PASS_LLVM_CLASS: Record<PassId, string> = {
+  mem2reg: 'PromotePass',
+  instcombine: 'InstCombinePass',
+  sccp: 'SCCPPass',
+  gvn: 'GVNPass',
+  licm: 'LICMPass',
+  simplifycfg: 'SimplifyCFGPass',
+  dce: 'DCEPass',
+  'structurize-cfg': 'StructurizeCFGPass',
+};
+
+export const OPT_LEVEL_PIPELINES: Record<Exclude<OptPresetFlag, 'custom'>, PassId[]> = {
+  '-O0': [],
+  '-O1': ['mem2reg', 'instcombine', 'simplifycfg', 'dce'],
+  '-O2': ['mem2reg', 'instcombine', 'simplifycfg', 'sccp', 'gvn', 'licm', 'simplifycfg', 'dce'],
+  '-O3': ['mem2reg', 'instcombine', 'sccp', 'gvn', 'licm', 'instcombine', 'simplifycfg', 'dce'],
+};
+
+export function parsePassesCliFlag(cliInput: string, track: TargetTrack): PassId[] {
+  const cleaned = cliInput.replace(/^-passes=/, '').trim();
+  if (!cleaned) return [];
+  const validSet = new Set<string>(Object.keys(PASS_LABELS));
+  const out: PassId[] = [];
+  for (const rawPart of cleaned.split(',')) {
+    const p = rawPart.trim().toLowerCase();
+    if (validSet.has(p)) out.push(p as PassId);
+    else if (p === 'uniformity' || p === 'structurizecfg') out.push('structurize-cfg');
+  }
+  if (track === 'gpu' && out.length > 0 && !out.includes('structurize-cfg')) {
+    out.push('structurize-cfg');
+  }
+  return out;
+}
+
+export function formatOptPrintDump(
+  initialIR: string,
+  logs: PassExecutionLog[],
+  printMode: PrintDumpOption,
+  filterPassId: PassId | 'all',
+  fnName: string
+): string {
+  const chunks: string[] = [];
+
+  if (printMode === 'print-before-all') {
+    chunks.push(`; *** IR Dump Before Pipeline on @${fnName} ***\n${initialIR}`);
+  }
+
+  for (const log of logs) {
+    if (printMode === 'print-after-pass' && filterPassId !== 'all' && log.passId !== filterPassId) {
+      continue;
+    }
+    if (printMode === 'print-changed' && !log.changed) {
+      chunks.push(`; *** IR Dump After ${log.llvmPassClass} on @${fnName} *** (omitted: unchanged)`);
+      continue;
+    }
+
+    if (printMode === 'print-before-all') {
+      chunks.push(`; *** IR Dump Before ${log.llvmPassClass} (${log.passId}) on @${fnName} ***\n${log.beforeIR}`);
+    } else {
+      const statusTag = log.changed ? 'changed' : 'unchanged';
+      chunks.push(
+        `; *** IR Dump After ${log.llvmPassClass} (-passes=${log.passId}, ${statusTag}) on @${fnName} ***\n${log.irSnapshot}`
+      );
+    }
+  }
+
+  if (chunks.length === 0) {
+    return `; 当前筛选条件下无 Pass IR 输出（请确保启用了对应 Pass 或取消仅显示变更过滤）`;
+  }
+  return chunks.join('\n\n; ' + '-'.repeat(64) + '\n\n');
+}
 
 export function runPassPipeline(
   initialFn: IRFunction,
@@ -1631,6 +1816,7 @@ export function runPassPipeline(
   const logs: PassExecutionLog[] = [];
 
   for (const passId of selectedPasses) {
+    const beforeIR = formatLLVMIR(current);
     let result: { fn: IRFunction; changed: boolean; actions: string[] };
     switch (passId) {
       case 'mem2reg':
@@ -1648,6 +1834,9 @@ export function runPassPipeline(
       case 'licm':
         result = runLICM(current);
         break;
+      case 'simplifycfg':
+        result = runSimplifyCFG(current);
+        break;
       case 'dce':
         result = runDCE(current);
         break;
@@ -1657,13 +1846,17 @@ export function runPassPipeline(
     }
     current = result.fn;
     rebuildCFG(current.blocks);
+    const afterIR = formatLLVMIR(current);
     logs.push({
       passId,
+      llvmPassClass: PASS_LLVM_CLASS[passId],
       passName: PASS_LABELS[passId],
       changed: result.changed,
       summary: result.changed ? `已修改 IR（${result.actions.length} 项变换）` : 'IR 无变化 (No-Op)',
       actions: result.actions,
-      irSnapshot: formatLLVMIR(current),
+      beforeIR,
+      irSnapshot: afterIR,
+      diffLines: computeIRDiff(beforeIR, afterIR),
     });
   }
 
