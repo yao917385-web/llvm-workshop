@@ -1,0 +1,8 @@
+{
+  "name": "LLVM 架构工坊",
+  "description": "面向编译器工程师的 LLVM 交互式学习平台：从零构建 IR、中端 Pass 算法与 Target Hook 接口解析、CPU 与 GPU 架构路线、新 Target 移植实战及在线 IR 单步调试台。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
