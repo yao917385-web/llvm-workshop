@@ -28,7 +28,35 @@ interface Token {
   value: string;
 }
 
-const KEYWORDS = new Set(['int', 'if', 'else', 'while', 'for', 'return', 'void']);
+const CONTROL_KEYWORDS = new Set([
+  'if',
+  'else',
+  'while',
+  'for',
+  'return',
+]);
+
+const TYPE_QUALIFIERS = new Set(['const', 'volatile', 'restrict', 'static', 'inline']);
+
+const TYPE_KEYWORDS = new Set([
+  'void',
+  'int',
+  'unsigned',
+  'signed',
+  'char',
+  'short',
+  'long',
+  'bool',
+  'size_t',
+  'int8_t',
+  'uint8_t',
+  'int16_t',
+  'uint16_t',
+  'int32_t',
+  'uint32_t',
+  'int64_t',
+  'uint64_t',
+]);
 
 function tokenizeMiniC(src: string): Token[] {
   const tokens: Token[] = [];
@@ -37,6 +65,21 @@ function tokenizeMiniC(src: string): Token[] {
     const ch = src[i];
     if (/\s/.test(ch)) {
       i++;
+      continue;
+    }
+    // Preprocessor directives (#include, #define, #pragma, etc.)
+    if (ch === '#') {
+      while (i < src.length) {
+        if (src[i] === '\\' && src[i + 1] === '\n') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '\n') {
+          i++;
+          break;
+        }
+        i++;
+      }
       continue;
     }
     if (ch === '/' && src[i + 1] === '/') {
@@ -49,16 +92,32 @@ function tokenizeMiniC(src: string): Token[] {
       i += 2;
       continue;
     }
+    // Hex, binary, or decimal integer literals with optional u/l suffixes
     if (/[0-9]/.test(ch)) {
       let num = '';
-      while (i < src.length && /[0-9]/.test(src[i])) num += src[i++];
+      if (ch === '0' && (src[i + 1] === 'x' || src[i + 1] === 'X')) {
+        num = src.slice(i, i + 2);
+        i += 2;
+        while (i < src.length && /[0-9a-fA-F]/.test(src[i])) num += src[i++];
+        num = String(parseInt(num, 16));
+      } else if (ch === '0' && (src[i + 1] === 'b' || src[i + 1] === 'B')) {
+        i += 2;
+        let bin = '';
+        while (i < src.length && /[01]/.test(src[i])) bin += src[i++];
+        num = String(parseInt(bin || '0', 2));
+      } else {
+        while (i < src.length && /[0-9]/.test(src[i])) num += src[i++];
+      }
+      while (i < src.length && /[uUlL]/.test(src[i])) i++;
       tokens.push({ type: 'num', value: num });
       continue;
     }
     if (/[a-zA-Z_]/.test(ch)) {
       let id = '';
       while (i < src.length && /[a-zA-Z0-9_]/.test(src[i])) id += src[i++];
-      tokens.push({ type: KEYWORDS.has(id) ? 'kw' : 'id', value: id });
+      const isKw =
+        CONTROL_KEYWORDS.has(id) || TYPE_QUALIFIERS.has(id) || TYPE_KEYWORDS.has(id);
+      tokens.push({ type: isKw ? 'kw' : 'id', value: id });
       continue;
     }
     const two = src.slice(i, i + 2);
@@ -67,7 +126,7 @@ function tokenizeMiniC(src: string): Token[] {
       i += 2;
       continue;
     }
-    if ('+-*/%<>=!&|^'.includes(ch)) {
+    if ('+-*/%<>=!&|^~'.includes(ch)) {
       tokens.push({ type: 'op', value: ch });
       i++;
       continue;
@@ -83,16 +142,28 @@ function tokenizeMiniC(src: string): Token[] {
   return tokens;
 }
 
+interface CTypeInfo {
+  llvmTy: string; // e.g., 'i8', 'i16', 'i32', 'i64', 'ptr', 'void'
+  elemTy: string; // pointee LLVM type if pointer, else same as llvmTy
+  bits: number;
+  align: number;
+  isUnsigned: boolean;
+  isPtr: boolean;
+}
+
 type ExprNode =
   | { kind: 'num'; value: number }
   | { kind: 'var'; name: string }
+  | { kind: 'index'; base: ExprNode; index: ExprNode }
+  | { kind: 'cast'; targetType: CTypeInfo; expr: ExprNode }
   | { kind: 'call'; name: string; args: ExprNode[] }
   | { kind: 'unary'; op: string; expr: ExprNode }
   | { kind: 'bin'; op: string; left: ExprNode; right: ExprNode };
 
 type StmtNode =
-  | { kind: 'decl'; name: string; init?: ExprNode }
+  | { kind: 'decl'; cType: CTypeInfo; name: string; init?: ExprNode }
   | { kind: 'assign'; name: string; expr: ExprNode }
+  | { kind: 'indexAssign'; name: string; index: ExprNode; expr: ExprNode }
   | { kind: 'if'; cond: ExprNode; thenBranch: StmtNode[]; elseBranch?: StmtNode[] }
   | { kind: 'while'; cond: ExprNode; body: StmtNode[] }
   | { kind: 'for'; init?: StmtNode; cond?: ExprNode; step?: StmtNode; body: StmtNode[] }
@@ -106,8 +177,8 @@ class MiniCParser {
     this.tokens = tokens;
   }
 
-  private peek(): Token {
-    return this.tokens[this.pos] ?? { type: 'eof', value: '' };
+  private peek(offset = 0): Token {
+    return this.tokens[this.pos + offset] ?? { type: 'eof', value: '' };
   }
 
   private next(): Token {
@@ -124,33 +195,144 @@ class MiniCParser {
     return t;
   }
 
+  private isTypeStart(offset = 0): boolean {
+    const v = this.peek(offset).value;
+    return TYPE_QUALIFIERS.has(v) || TYPE_KEYWORDS.has(v);
+  }
+
+  private parseCType(): CTypeInfo {
+    while (TYPE_QUALIFIERS.has(this.peek().value)) {
+      this.next();
+    }
+    const specifiers: string[] = [];
+    while (TYPE_KEYWORDS.has(this.peek().value)) {
+      specifiers.push(this.next().value);
+    }
+    while (TYPE_QUALIFIERS.has(this.peek().value)) {
+      this.next();
+    }
+    if (specifiers.length === 0) {
+      throw new Error(`语法错误：期望 C 类型名，实际遇到 '${this.peek().value || 'EOF'}'`);
+    }
+
+    let baseTy = 'i32';
+    let bits = 32;
+    let align = 4;
+    let isUnsigned = specifiers.includes('unsigned');
+
+    const last = specifiers[specifiers.length - 1];
+    if (specifiers.includes('void')) {
+      baseTy = 'void';
+      bits = 0;
+      align = 1;
+    } else if (last === 'uint8_t') {
+      baseTy = 'i8';
+      bits = 8;
+      align = 1;
+      isUnsigned = true;
+    } else if (last === 'int8_t' || last === 'char') {
+      baseTy = 'i8';
+      bits = 8;
+      align = 1;
+    } else if (last === 'uint16_t') {
+      baseTy = 'i16';
+      bits = 16;
+      align = 2;
+      isUnsigned = true;
+    } else if (last === 'int16_t' || last === 'short') {
+      baseTy = 'i16';
+      bits = 16;
+      align = 2;
+    } else if (last === 'uint32_t') {
+      baseTy = 'i32';
+      bits = 32;
+      align = 4;
+      isUnsigned = true;
+    } else if (last === 'int32_t' || last === 'int' || last === 'unsigned' || last === 'signed') {
+      baseTy = 'i32';
+      bits = 32;
+      align = 4;
+    } else if (last === 'uint64_t' || last === 'size_t') {
+      baseTy = 'i64';
+      bits = 64;
+      align = 8;
+      isUnsigned = true;
+    } else if (last === 'int64_t' || last === 'long') {
+      baseTy = 'i64';
+      bits = 64;
+      align = 8;
+    } else if (last === 'bool') {
+      baseTy = 'i1';
+      bits = 1;
+      align = 1;
+      isUnsigned = true;
+    }
+
+    let ptrCount = 0;
+    while (this.peek().value === '*') {
+      this.next();
+      ptrCount++;
+      while (TYPE_QUALIFIERS.has(this.peek().value)) this.next();
+    }
+
+    if (ptrCount > 0) {
+      return {
+        llvmTy: 'ptr',
+        elemTy: baseTy === 'void' ? 'i8' : baseTy,
+        bits: 64,
+        align: 8,
+        isUnsigned,
+        isPtr: true,
+      };
+    }
+
+    return {
+      llvmTy: baseTy,
+      elemTy: baseTy,
+      bits,
+      align,
+      isUnsigned,
+      isPtr: false,
+    };
+  }
+
   parseFunction(): {
-    returnType: string;
+    returnType: CTypeInfo;
     name: string;
-    params: { type: string; name: string }[];
+    params: { cType: CTypeInfo; name: string }[];
     body: StmtNode[];
   } {
-    const retTok = this.next();
-    if (retTok.value !== 'int' && retTok.value !== 'void') {
-      throw new Error(`语法错误：函数返回类型应为 int 或 void，实际为 '${retTok.value}'`);
-    }
+    const returnType = this.parseCType();
     const nameTok = this.next();
     if (nameTok.type !== 'id') {
       throw new Error(`语法错误：期望函数名，实际为 '${nameTok.value}'`);
     }
     this.expect('(');
-    const params: { type: string; name: string }[] = [];
-    while (this.peek().value !== ')' && this.peek().type !== 'eof') {
-      this.expect('int');
-      const pName = this.next();
-      if (pName.type !== 'id') throw new Error('语法错误：期望参数名称');
-      params.push({ type: 'i32', name: pName.value });
-      if (this.peek().value === ',') this.next();
+    const params: { cType: CTypeInfo; name: string }[] = [];
+    if (!(this.peek().value === 'void' && this.peek(1).value === ')')) {
+      while (this.peek().value !== ')' && this.peek().type !== 'eof') {
+        const cType = this.parseCType();
+        const pName = this.next();
+        if (pName.type !== 'id') throw new Error('语法错误：期望参数名称');
+        if (this.peek().value === '[') {
+          this.next();
+          if (this.peek().type === 'num') this.next();
+          this.expect(']');
+          cType.isPtr = true;
+          cType.elemTy = cType.llvmTy;
+          cType.llvmTy = 'ptr';
+          cType.align = 8;
+        }
+        params.push({ cType, name: pName.value });
+        if (this.peek().value === ',') this.next();
+      }
+    } else {
+      this.next(); // consume 'void'
     }
     this.expect(')');
     const body = this.parseBlock();
     return {
-      returnType: retTok.value === 'void' ? 'void' : 'i32',
+      returnType,
       name: nameTok.value,
       params,
       body,
@@ -172,8 +354,8 @@ class MiniCParser {
     if (t.value === '{') {
       return { kind: 'block', stmts: this.parseBlock() };
     }
-    if (t.value === 'int') {
-      this.next();
+    if (this.isTypeStart()) {
+      const cType = this.parseCType();
       const id = this.next();
       if (id.type !== 'id') throw new Error('语法错误：期望变量名');
       let init: ExprNode | undefined;
@@ -182,7 +364,7 @@ class MiniCParser {
         init = this.parseExpr();
       }
       this.expect(';');
-      return { kind: 'decl', name: id.value, init };
+      return { kind: 'decl', cType, name: id.value, init };
     }
     if (t.value === 'if') {
       this.next();
@@ -210,11 +392,11 @@ class MiniCParser {
       this.expect('(');
       let init: StmtNode | undefined;
       if (this.peek().value !== ';') {
-        if (this.peek().value === 'int') {
-          this.next();
+        if (this.isTypeStart()) {
+          const cType = this.parseCType();
           const id = this.next().value;
           this.expect('=');
-          init = { kind: 'decl', name: id, init: this.parseExpr() };
+          init = { kind: 'decl', cType, name: id, init: this.parseExpr() };
         } else {
           const id = this.next().value;
           this.expect('=');
@@ -242,6 +424,15 @@ class MiniCParser {
     }
     if (t.type === 'id') {
       const id = this.next().value;
+      if (this.peek().value === '[') {
+        this.next();
+        const index = this.parseExpr();
+        this.expect(']');
+        this.expect('=');
+        const expr = this.parseExpr();
+        this.expect(';');
+        return { kind: 'indexAssign', name: id, index, expr };
+      }
       this.expect('=');
       const expr = this.parseExpr();
       this.expect(';');
@@ -251,7 +442,52 @@ class MiniCParser {
   }
 
   private parseExpr(): ExprNode {
-    return this.parseEquality();
+    return this.parseLogicalOr();
+  }
+
+  private parseLogicalOr(): ExprNode {
+    let left = this.parseLogicalAnd();
+    while (this.peek().value === '||') {
+      const op = this.next().value;
+      left = { kind: 'bin', op, left, right: this.parseLogicalAnd() };
+    }
+    return left;
+  }
+
+  private parseLogicalAnd(): ExprNode {
+    let left = this.parseBitOr();
+    while (this.peek().value === '&&') {
+      const op = this.next().value;
+      left = { kind: 'bin', op, left, right: this.parseBitOr() };
+    }
+    return left;
+  }
+
+  private parseBitOr(): ExprNode {
+    let left = this.parseBitXor();
+    while (this.peek().value === '|') {
+      const op = this.next().value;
+      left = { kind: 'bin', op, left, right: this.parseBitXor() };
+    }
+    return left;
+  }
+
+  private parseBitXor(): ExprNode {
+    let left = this.parseBitAnd();
+    while (this.peek().value === '^') {
+      const op = this.next().value;
+      left = { kind: 'bin', op, left, right: this.parseBitAnd() };
+    }
+    return left;
+  }
+
+  private parseBitAnd(): ExprNode {
+    let left = this.parseEquality();
+    while (this.peek().value === '&') {
+      const op = this.next().value;
+      left = { kind: 'bin', op, left, right: this.parseEquality() };
+    }
+    return left;
   }
 
   private parseEquality(): ExprNode {
@@ -274,7 +510,7 @@ class MiniCParser {
 
   private parseShift(): ExprNode {
     let left = this.parseAdd();
-    while (['<<', '>>', '&', '|', '^'].includes(this.peek().value)) {
+    while (['<<', '>>'].includes(this.peek().value)) {
       const op = this.next().value;
       left = { kind: 'bin', op, left, right: this.parseAdd() };
     }
@@ -291,20 +527,46 @@ class MiniCParser {
   }
 
   private parseMul(): ExprNode {
-    let left = this.parsePrimary();
+    let left = this.parseUnary();
     while (['*', '/', '%'].includes(this.peek().value)) {
       const op = this.next().value;
-      left = { kind: 'bin', op, left, right: this.parsePrimary() };
+      left = { kind: 'bin', op, left, right: this.parseUnary() };
     }
     return left;
+  }
+
+  private parseUnary(): ExprNode {
+    if (this.peek().value === '(' && this.isTypeStart(1)) {
+      this.next(); // '('
+      const targetType = this.parseCType();
+      this.expect(')');
+      return { kind: 'cast', targetType, expr: this.parseUnary() };
+    }
+    if (['-', '~', '!', '*'].includes(this.peek().value)) {
+      const op = this.next().value;
+      return { kind: 'unary', op, expr: this.parseUnary() };
+    }
+    return this.parsePostfix();
+  }
+
+  private parsePostfix(): ExprNode {
+    let expr = this.parsePrimary();
+    while (true) {
+      if (this.peek().value === '[') {
+        this.next();
+        const index = this.parseExpr();
+        this.expect(']');
+        expr = { kind: 'index', base: expr, index };
+      } else {
+        break;
+      }
+    }
+    return expr;
   }
 
   private parsePrimary(): ExprNode {
     const t = this.next();
     if (t.type === 'num') return { kind: 'num', value: parseInt(t.value, 10) };
-    if (t.value === '-') {
-      return { kind: 'unary', op: '-', expr: this.parsePrimary() };
-    }
     if (t.value === '(') {
       const e = this.parseExpr();
       this.expect(')');
@@ -327,6 +589,14 @@ class MiniCParser {
   }
 }
 
+interface LoweredVal {
+  val: string;
+  llvmTy: string;
+  elemTy?: string;
+  isUnsigned: boolean;
+  isBool: boolean;
+}
+
 export function compileMiniCToIR(src: string): string {
   const tokens = tokenizeMiniC(src);
   const fn = new MiniCParser(tokens).parseFunction();
@@ -343,19 +613,21 @@ export function compileMiniCToIR(src: string): string {
 
   const allocas: string[] = [];
   const varSlots: Record<string, string> = {};
+  const varTypes: Record<string, CTypeInfo> = {};
 
-  const ensureVarSlot = (name: string): string => {
+  const ensureVarSlot = (name: string, cType: CTypeInfo): string => {
     if (!varSlots[name]) {
       const slot = `%${name}.addr`;
       varSlots[name] = slot;
-      allocas.push(`  ${slot} = alloca i32, align 4`);
+      varTypes[name] = cType;
+      allocas.push(`  ${slot} = alloca ${cType.llvmTy}, align ${cType.align}`);
     }
     return varSlots[name];
   };
 
   for (const p of fn.params) {
-    const slot = ensureVarSlot(p.name);
-    curBlock.lines.push(`  store i32 %${p.name}, ptr ${slot}, align 4`);
+    const slot = ensureVarSlot(p.name, p.cType);
+    curBlock.lines.push(`  store ${p.cType.llvmTy} %${p.name}, ptr ${slot}, align ${p.cType.align}`);
   }
 
   const emit = (line: string) => {
@@ -373,63 +645,163 @@ export function compileMiniCToIR(src: string): string {
     }
   };
 
-  const lowerExpr = (e: ExprNode): { val: string; isBool: boolean } => {
-    if (e.kind === 'num') return { val: String(e.value), isBool: false };
+  const castValue = (
+    v: LoweredVal,
+    targetTy: string,
+    targetUnsigned: boolean
+  ): LoweredVal => {
+    if (v.llvmTy === targetTy) {
+      return { ...v, isUnsigned: targetUnsigned };
+    }
+    const widthMap: Record<string, number> = { i1: 1, i8: 8, i16: 16, i32: 32, i64: 64 };
+    const srcW = widthMap[v.llvmTy] ?? 32;
+    const dstW = widthMap[targetTy] ?? 32;
+    if (v.llvmTy === 'ptr' || targetTy === 'ptr') {
+      return { val: v.val, llvmTy: targetTy, isUnsigned: targetUnsigned, isBool: false };
+    }
+    if (/^-?\d+$/.test(v.val)) {
+      return { val: v.val, llvmTy: targetTy, isUnsigned: targetUnsigned, isBool: targetTy === 'i1' };
+    }
+    const reg = freshTemp('conv.');
+    if (srcW < dstW) {
+      const extOp = v.isUnsigned ? 'zext' : 'sext';
+      emit(`${reg} = ${extOp} ${v.llvmTy} ${v.val} to ${targetTy}`);
+    } else {
+      emit(`${reg} = trunc ${v.llvmTy} ${v.val} to ${targetTy}`);
+    }
+    return { val: reg, llvmTy: targetTy, isUnsigned: targetUnsigned, isBool: targetTy === 'i1' };
+  };
+
+  const lowerExpr = (e: ExprNode): LoweredVal => {
+    if (e.kind === 'num') {
+      return { val: String(e.value), llvmTy: 'i32', isUnsigned: false, isBool: false };
+    }
     if (e.kind === 'var') {
       const slot = varSlots[e.name];
-      if (!slot) throw new Error(`语义错误：未声明的变量 '${e.name}'`);
+      const vType = varTypes[e.name];
+      if (!slot || !vType) throw new Error(`语义错误：未声明的变量 '${e.name}'`);
       const reg = freshTemp(e.name + '.');
-      emit(`${reg} = load i32, ptr ${slot}, align 4`);
-      return { val: reg, isBool: false };
+      emit(`${reg} = load ${vType.llvmTy}, ptr ${slot}, align ${vType.align}`);
+      return {
+        val: reg,
+        llvmTy: vType.llvmTy,
+        elemTy: vType.elemTy,
+        isUnsigned: vType.isUnsigned,
+        isBool: vType.llvmTy === 'i1',
+      };
+    }
+    if (e.kind === 'index') {
+      const baseVal = lowerExpr(e.base);
+      const idxVal = lowerExpr(e.index);
+      const elemTy = baseVal.elemTy ?? 'i32';
+      const elemAlign = elemTy === 'i8' ? 1 : elemTy === 'i16' ? 2 : elemTy === 'i64' ? 8 : 4;
+      const idx64 =
+        /^-?\d+$/.test(idxVal.val)
+          ? idxVal.val
+          : castValue(idxVal, 'i64', idxVal.isUnsigned).val;
+      const gepReg = freshTemp('arrayidx.');
+      emit(`${gepReg} = getelementptr inbounds ${elemTy}, ptr ${baseVal.val}, i64 ${idx64}`);
+      const loadReg = freshTemp('ld.');
+      emit(`${loadReg} = load ${elemTy}, ptr ${gepReg}, align ${elemAlign}`);
+      return {
+        val: loadReg,
+        llvmTy: elemTy,
+        isUnsigned: baseVal.isUnsigned,
+        isBool: elemTy === 'i1',
+      };
+    }
+    if (e.kind === 'cast') {
+      const inner = lowerExpr(e.expr);
+      return castValue(inner, e.targetType.llvmTy, e.targetType.isUnsigned);
     }
     if (e.kind === 'unary') {
+      if (e.op === '*') {
+        return lowerExpr({ kind: 'index', base: e.expr, index: { kind: 'num', value: 0 } });
+      }
       const inner = lowerExpr(e.expr);
-      const reg = freshTemp('neg.');
-      emit(`${reg} = sub i32 0, ${inner.val}`);
-      return { val: reg, isBool: false };
+      if (e.op === '-') {
+        const reg = freshTemp('neg.');
+        emit(`${reg} = sub ${inner.llvmTy} 0, ${inner.val}`);
+        return { ...inner, val: reg };
+      }
+      if (e.op === '~') {
+        const reg = freshTemp('not.');
+        emit(`${reg} = xor ${inner.llvmTy} ${inner.val}, -1`);
+        return { ...inner, val: reg };
+      }
+      if (e.op === '!') {
+        const reg = freshTemp('lnot.');
+        emit(`${reg} = icmp eq ${inner.llvmTy} ${inner.val}, 0`);
+        return { val: reg, llvmTy: 'i1', isUnsigned: true, isBool: true };
+      }
     }
     if (e.kind === 'call') {
       if (e.name === 'tid') {
         const reg = freshTemp('tid.');
         emit(`${reg} = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()`);
-        return { val: reg, isBool: false };
+        return { val: reg, llvmTy: 'i32', isUnsigned: false, isBool: false };
       }
-      const loweredArgs = e.args.map((a) => `i32 ${lowerExpr(a).val}`).join(', ');
+      const loweredArgs = e.args
+        .map((a) => {
+          const av = lowerExpr(a);
+          return `${av.llvmTy} ${av.val}`;
+        })
+        .join(', ');
       const reg = freshTemp('call.');
       emit(`${reg} = call i32 @${e.name}(${loweredArgs})`);
-      return { val: reg, isBool: false };
+      return { val: reg, llvmTy: 'i32', isUnsigned: false, isBool: false };
     }
-    const l = lowerExpr(e.left);
-    const r = lowerExpr(e.right);
+    if (e.kind !== 'bin') {
+      throw new Error('语义错误：未知表达式类型');
+    }
+
+    let l = lowerExpr(e.left);
+    let r = lowerExpr(e.right);
+    const widthMap: Record<string, number> = { i1: 1, i8: 8, i16: 16, i32: 32, i64: 64 };
+    const lw = widthMap[l.llvmTy] ?? 32;
+    const rw = widthMap[r.llvmTy] ?? 32;
+    const targetBits = Math.max(32, lw, rw);
+    const opTy = targetBits === 64 ? 'i64' : 'i32';
+    const isUnsigned = l.isUnsigned || r.isUnsigned;
+    l = castValue(l, opTy, l.isUnsigned);
+    r = castValue(r, opTy, r.isUnsigned);
+
     const opMap: Record<string, string> = {
       '+': 'add',
       '-': 'sub',
       '*': 'mul',
-      '/': 'sdiv',
-      '%': 'srem',
+      '/': isUnsigned ? 'udiv' : 'sdiv',
+      '%': isUnsigned ? 'urem' : 'srem',
       '<<': 'shl',
-      '>>': 'ashr',
+      '>>': isUnsigned ? 'lshr' : 'ashr',
       '&': 'and',
       '|': 'or',
       '^': 'xor',
     };
     if (opMap[e.op]) {
       const reg = freshTemp();
-      emit(`${reg} = ${opMap[e.op]} i32 ${l.val}, ${r.val}`);
-      return { val: reg, isBool: false };
+      emit(`${reg} = ${opMap[e.op]} ${opTy} ${l.val}, ${r.val}`);
+      return { val: reg, llvmTy: opTy, isUnsigned, isBool: false };
     }
     const cmpMap: Record<string, string> = {
-      '<': 'slt',
-      '<=': 'sle',
-      '>': 'sgt',
-      '>=': 'sge',
+      '<': isUnsigned ? 'ult' : 'slt',
+      '<=': isUnsigned ? 'ule' : 'sle',
+      '>': isUnsigned ? 'ugt' : 'sgt',
+      '>=': isUnsigned ? 'uge' : 'sge',
       '==': 'eq',
       '!=': 'ne',
     };
     if (cmpMap[e.op]) {
       const reg = freshTemp('cmp.');
-      emit(`${reg} = icmp ${cmpMap[e.op]} i32 ${l.val}, ${r.val}`);
-      return { val: reg, isBool: true };
+      emit(`${reg} = icmp ${cmpMap[e.op]} ${opTy} ${l.val}, ${r.val}`);
+      return { val: reg, llvmTy: 'i1', isUnsigned: true, isBool: true };
+    }
+    if (e.op === '&&' || e.op === '||') {
+      const lBool = castValue(l, 'i1', true);
+      const rBool = castValue(r, 'i1', true);
+      const reg = freshTemp('logic.');
+      emit(`${reg} = ${e.op === '&&' ? 'and' : 'or'} i1 ${lBool.val}, ${rBool.val}`);
+      return { val: reg, llvmTy: 'i1', isUnsigned: true, isBool: true };
     }
     throw new Error(`暂不支持的操作符 '${e.op}'`);
   };
@@ -438,7 +810,7 @@ export function compileMiniCToIR(src: string): string {
     const res = lowerExpr(e);
     if (res.isBool) return res.val;
     const reg = freshTemp('tobool.');
-    emit(`${reg} = icmp ne i32 ${res.val}, 0`);
+    emit(`${reg} = icmp ne ${res.llvmTy} ${res.val}, 0`);
     return reg;
   };
 
@@ -448,19 +820,44 @@ export function compileMiniCToIR(src: string): string {
       if (s.kind === 'block') {
         lowerStmts(s.stmts);
       } else if (s.kind === 'decl') {
-        const slot = ensureVarSlot(s.name);
+        const slot = ensureVarSlot(s.name, s.cType);
         if (s.init) {
-          const val = lowerExpr(s.init);
-          emit(`store i32 ${val.val}, ptr ${slot}, align 4`);
+          const val = castValue(lowerExpr(s.init), s.cType.llvmTy, s.cType.isUnsigned);
+          emit(`store ${s.cType.llvmTy} ${val.val}, ptr ${slot}, align ${s.cType.align}`);
         }
       } else if (s.kind === 'assign') {
-        const slot = ensureVarSlot(s.name);
-        const val = lowerExpr(s.expr);
-        emit(`store i32 ${val.val}, ptr ${slot}, align 4`);
+        const vType = varTypes[s.name] ?? {
+          llvmTy: 'i32',
+          elemTy: 'i32',
+          bits: 32,
+          align: 4,
+          isUnsigned: false,
+          isPtr: false,
+        };
+        const slot = ensureVarSlot(s.name, vType);
+        const val = castValue(lowerExpr(s.expr), vType.llvmTy, vType.isUnsigned);
+        emit(`store ${vType.llvmTy} ${val.val}, ptr ${slot}, align ${vType.align}`);
+      } else if (s.kind === 'indexAssign') {
+        const slot = varSlots[s.name];
+        const vType = varTypes[s.name];
+        if (!slot || !vType) throw new Error(`语义错误：未声明的指针/数组 '${s.name}'`);
+        const basePtr = freshTemp(s.name + '.');
+        emit(`${basePtr} = load ptr, ptr ${slot}, align 8`);
+        const idxVal = lowerExpr(s.index);
+        const idx64 =
+          /^-?\d+$/.test(idxVal.val)
+            ? idxVal.val
+            : castValue(idxVal, 'i64', idxVal.isUnsigned).val;
+        const gepReg = freshTemp('arrayidx.');
+        emit(`${gepReg} = getelementptr inbounds ${vType.elemTy}, ptr ${basePtr}, i64 ${idx64}`);
+        const elemAlign =
+          vType.elemTy === 'i8' ? 1 : vType.elemTy === 'i16' ? 2 : vType.elemTy === 'i64' ? 8 : 4;
+        const val = castValue(lowerExpr(s.expr), vType.elemTy, vType.isUnsigned);
+        emit(`store ${vType.elemTy} ${val.val}, ptr ${gepReg}, align ${elemAlign}`);
       } else if (s.kind === 'return') {
-        if (s.expr) {
-          const val = lowerExpr(s.expr);
-          emit(`ret i32 ${val.val}`);
+        if (s.expr && fn.returnType.llvmTy !== 'void') {
+          const val = castValue(lowerExpr(s.expr), fn.returnType.llvmTy, fn.returnType.isUnsigned);
+          emit(`ret ${fn.returnType.llvmTy} ${val.val}`);
         } else {
           emit(`ret void`);
         }
@@ -552,15 +949,14 @@ export function compileMiniCToIR(src: string): string {
   lowerStmts(fn.body);
 
   if (!curBlock.terminated) {
-    emit(fn.returnType === 'void' ? 'ret void' : 'ret i32 0');
+    emit(fn.returnType.llvmTy === 'void' ? 'ret void' : `ret ${fn.returnType.llvmTy} 0`);
     curBlock.terminated = true;
   }
 
-  // Prepend allocas to entry block
   entryBlock.lines = [...allocas, ...entryBlock.lines];
 
-  const paramSig = fn.params.map((p) => `${p.type} %${p.name}`).join(', ');
-  const out: string[] = [`define ${fn.returnType} @${fn.name}(${paramSig}) {`];
+  const paramSig = fn.params.map((p) => `${p.cType.llvmTy} %${p.name}`).join(', ');
+  const out: string[] = [`define ${fn.returnType.llvmTy} @${fn.name}(${paramSig}) {`];
   for (const b of blocks) {
     out.push(`${b.label}:`);
     out.push(...b.lines);
@@ -691,10 +1087,10 @@ function parseIRInstruction(code: string, comment?: string): IRInstruction {
 
   if (rhs.startsWith('store ')) {
     inst.opcode = 'store';
-    const m = rhs.match(/^store\s+(\S+)\s+(\S+),\s*\S+\s+([^,\s]+)/);
+    const m = rhs.match(/^store\s+(<\d+\s+x\s+[^>]+>|\S+)\s+(<[^>]+>|\S+),\s*\S+\s+([^,\s]+)/);
     if (m) {
-      inst.type = m[1];
-      inst.args = [m[2], m[3]];
+      inst.type = m[1].trim();
+      inst.args = [m[2].trim(), m[3].trim()];
     }
     return inst;
   }
@@ -711,9 +1107,9 @@ function parseIRInstruction(code: string, comment?: string): IRInstruction {
 
   if (rhs.startsWith('phi ')) {
     inst.opcode = 'phi';
-    const typeMatch = rhs.match(/^phi\s+(\S+)\s+(.*)$/);
+    const typeMatch = rhs.match(/^phi\s+(<\d+\s+x\s+[^>]+>|\S+)\s+(.*)$/);
     if (typeMatch) {
-      inst.type = typeMatch[1];
+      inst.type = typeMatch[1].trim();
       const pairMatches = [...typeMatch[2].matchAll(/\[\s*([^,\]]+)\s*,\s*%([a-zA-Z0-9_.-]+)\s*\]/g)];
       inst.phiPairs = pairMatches.map((pm) => ({ val: pm[1].trim(), label: pm[2].trim() }));
       inst.args = inst.phiPairs.map((p) => p.val);
@@ -723,10 +1119,10 @@ function parseIRInstruction(code: string, comment?: string): IRInstruction {
 
   if (rhs.startsWith('icmp ')) {
     inst.opcode = 'icmp';
-    const m = rhs.match(/^icmp\s+(\S+)\s+(\S+)\s+([^,]+),\s*(.+)$/);
+    const m = rhs.match(/^icmp\s+(\S+)\s+(<\d+\s+x\s+[^>]+>|\S+)\s+(<[^>]+>|[^,]+),\s*(.+)$/);
     if (m) {
       inst.pred = m[1];
-      inst.type = m[2];
+      inst.type = m[2].trim();
       inst.args = [m[3].trim(), m[4].trim()];
     }
     return inst;
@@ -756,9 +1152,9 @@ function parseIRInstruction(code: string, comment?: string): IRInstruction {
       inst.type = 'void';
       inst.args = [];
     } else {
-      const m = rhs.match(/^ret\s+(\S+)\s+(.+)$/);
+      const m = rhs.match(/^ret\s+(<\d+\s+x\s+[^>]+>|\S+)\s+(.+)$/);
       if (m) {
-        inst.type = m[1];
+        inst.type = m[1].trim();
         inst.args = [m[2].trim()];
       }
     }
@@ -767,25 +1163,39 @@ function parseIRInstruction(code: string, comment?: string): IRInstruction {
 
   if (rhs.startsWith('call ')) {
     inst.opcode = 'call';
-    const m = rhs.match(/^call\s+(\S+)\s+@([^(]+)\(([^)]*)\)/);
+    const m = rhs.match(/^call\s+(<\d+\s+x\s+[^>]+>|\S+)\s+@([^(]+)\(([^)]*)\)/);
     if (m) {
-      inst.type = m[1];
-      inst.args = [m[2], m[3].trim()];
+      inst.type = m[1].trim();
+      inst.args = [m[2].trim(), m[3].trim()];
     }
     return inst;
   }
 
-  const binMatch = rhs.match(/^(add|sub|mul|sdiv|srem|shl|ashr|and|or|xor)\s+(?:nsw\s+|nuw\s+)?(\S+)\s+([^,]+),\s*(.+)$/);
+  const binMatch = rhs.match(/^(add|sub|mul|sdiv|udiv|srem|urem|shl|lshr|ashr|and|or|xor)\s+(?:nsw\s+|nuw\s+|exact\s+)*(<\d+\s+x\s+[^>]+>|\S+)\s+(<[^>]+>|[^,]+),\s*(.+)$/);
   if (binMatch) {
     inst.opcode = binMatch[1];
-    inst.type = binMatch[2];
+    inst.type = binMatch[2].trim();
     inst.args = [binMatch[3].trim(), binMatch[4].trim()];
+    return inst;
+  }
+
+  const castMatch = rhs.match(/^(zext|sext|trunc|bitcast)\s+(?:nneg\s+)?(<\d+\s+x\s+[^>]+>|\S+)\s+(<[^>]+>|\S+)\s+to\s+(<\d+\s+x\s+[^>]+>|\S+)/);
+  if (castMatch) {
+    inst.opcode = castMatch[1];
+    inst.type = castMatch[4].trim();
+    inst.args = [castMatch[3].trim(), castMatch[2].trim()];
     return inst;
   }
 
   if (rhs.startsWith('getelementptr ')) {
     inst.opcode = 'getelementptr';
-    inst.args = [rhs];
+    const gm = rhs.match(/^getelementptr\s+(?:inbounds\s+)?([^,]+),\s*\S+\s+([^,\s]+),\s*\S+\s+([^,\s]+)/);
+    if (gm) {
+      inst.type = gm[1].trim();
+      inst.args = [gm[2].trim(), gm[3].trim()];
+    } else {
+      inst.args = [rhs];
+    }
     return inst;
   }
 
@@ -937,18 +1347,23 @@ function runMem2Reg(input: IRFunction): { fn: IRFunction; changed: boolean; acti
   const fn = cloneFunction(input);
   const actions: string[] = [];
 
-  // Find promotable scalar allocas in entry block
+  // Find promotable scalar/pointer allocas in entry block
   const entry = fn.blocks[0];
   const allocas = entry.instructions
-    .filter((inst) => inst.opcode === 'alloca' && inst.dest && (inst.type === 'i32' || inst.type === 'i1'))
-    .map((inst) => inst.dest!);
+    .filter(
+      (inst) =>
+        inst.opcode === 'alloca' &&
+        inst.dest &&
+        ['i1', 'i8', 'i16', 'i32', 'i64', 'ptr'].includes(inst.type ?? '')
+    )
+    .map((inst) => ({ slot: inst.dest!, ty: inst.type ?? 'i32' }));
 
   if (allocas.length === 0) {
     return { fn, changed: false, actions: ['未发现可提升的标量 alloca 槽位（可能已处于 SSA 形式）'] };
   }
 
   // Check if any alloca address escapes (used in call or gep)
-  const promotable = allocas.filter((slot) => {
+  const promotable = allocas.filter(({ slot }) => {
     for (const b of fn.blocks) {
       for (const inst of b.instructions) {
         if (inst.opcode !== 'alloca' && inst.opcode !== 'load' && inst.opcode !== 'store') {
@@ -985,7 +1400,7 @@ function runMem2Reg(input: IRFunction): { fn: IRFunction; changed: boolean; acti
 
   const blockMap = new Map(fn.blocks.map((b) => [b.label, b]));
 
-  for (const slot of promotable) {
+  for (const { slot, ty: slotType } of promotable) {
     const baseName = slot.replace(/^%/, '').replace(/\.addr$/, '');
     // Find def blocks (stores to slot)
     const defBlocks = new Set<string>();
@@ -1075,13 +1490,13 @@ function runMem2Reg(input: IRFunction): { fn: IRFunction; changed: boolean; acti
       const incoming = b.predecessors
         .map((pred) => `[ ${info.pairs.get(pred) ?? '0'}, %${pred} ]`)
         .join(', ');
-      const raw = `${info.dest} = phi i32 ${incoming}`;
+      const raw = `${info.dest} = phi ${slotType} ${incoming}`;
       const phiInst = parseIRInstruction(raw, '由 Mem2Reg 插入的 Phi 节点');
       b.instructions.unshift(phiInst);
     }
 
     actions.push(
-      `将 ${slot} 提升为 SSA 寄存器${phiBlocks.size > 0 ? `，并在 ${[...phiBlocks].map((l) => `%${l}`).join(', ')} 插入 Phi 节点` : '（无需 Phi 节点）'}`
+      `将 ${slot} (${slotType}) 提升为 SSA 寄存器${phiBlocks.size > 0 ? `，并在 ${[...phiBlocks].map((l) => `%${l}`).join(', ')} 插入 Phi 节点` : '（无需 Phi 节点）'}`
     );
   }
 
@@ -1098,10 +1513,16 @@ function evalConstBinary(opcode: string, a: number, b: number): number | null {
       return Math.imul(a, b);
     case 'sdiv':
       return b !== 0 ? (a / b) | 0 : null;
+    case 'udiv':
+      return b !== 0 ? ((a >>> 0) / (b >>> 0)) >>> 0 : null;
     case 'srem':
       return b !== 0 ? (a % b) | 0 : null;
+    case 'urem':
+      return b !== 0 ? ((a >>> 0) % (b >>> 0)) >>> 0 : null;
     case 'shl':
       return a << b;
+    case 'lshr':
+      return a >>> b;
     case 'ashr':
       return a >> b;
     case 'and':
@@ -1129,6 +1550,14 @@ function evalConstIcmp(pred: string, a: number, b: number): number | null {
       return a > b ? 1 : 0;
     case 'sge':
       return a >= b ? 1 : 0;
+    case 'ult':
+      return (a >>> 0) < (b >>> 0) ? 1 : 0;
+    case 'ule':
+      return (a >>> 0) <= (b >>> 0) ? 1 : 0;
+    case 'ugt':
+      return (a >>> 0) > (b >>> 0) ? 1 : 0;
+    case 'uge':
+      return (a >>> 0) >= (b >>> 0) ? 1 : 0;
     default:
       return null;
   }
@@ -1269,7 +1698,7 @@ function runSCCP(input: IRFunction): { fn: IRFunction; changed: boolean; actions
     iter = false;
     for (const b of fn.blocks) {
       for (const inst of b.instructions) {
-        if (inst.dest && ['add', 'sub', 'mul', 'sdiv', 'srem', 'shl', 'ashr', 'and', 'or', 'xor'].includes(inst.opcode)) {
+        if (inst.dest && ['add', 'sub', 'mul', 'sdiv', 'udiv', 'srem', 'urem', 'shl', 'lshr', 'ashr', 'and', 'or', 'xor'].includes(inst.opcode)) {
           const a = isIntLit(inst.args[0]) ? Number(inst.args[0]) : constMap.get(inst.args[0]);
           const c = isIntLit(inst.args[1]) ? Number(inst.args[1]) : constMap.get(inst.args[1]);
           if (a !== undefined && c !== undefined) {
@@ -1278,6 +1707,18 @@ function runSCCP(input: IRFunction): { fn: IRFunction; changed: boolean; actions
               constMap.set(inst.dest, val);
               replaceUses(fn, inst.dest, String(val));
               actions.push(`SCCP 常量传播：${inst.dest} = ${val}`);
+              changed = true;
+              iter = true;
+            }
+          }
+        } else if (inst.dest && ['zext', 'sext', 'trunc', 'bitcast'].includes(inst.opcode)) {
+          const a = isIntLit(inst.args[0]) ? Number(inst.args[0]) : constMap.get(inst.args[0]);
+          if (a !== undefined) {
+            const val = evalCastValue(inst.opcode, a, inst.args[1] ?? 'i8', inst.type ?? 'i32');
+            if (constMap.get(inst.dest) !== val) {
+              constMap.set(inst.dest, val);
+              replaceUses(fn, inst.dest, String(val));
+              actions.push(`SCCP 类型转换常量折叠：${inst.dest} = ${val}`);
               changed = true;
               iter = true;
             }
@@ -1375,7 +1816,7 @@ function runGVN(input: IRFunction): { fn: IRFunction; changed: boolean; actions:
 
   rebuildCFG(fn.blocks);
   const dom = computeDominators(fn.blocks);
-  const pureOps = new Set(['add', 'sub', 'mul', 'sdiv', 'srem', 'shl', 'ashr', 'and', 'or', 'xor', 'icmp']);
+  const pureOps = new Set(['add', 'sub', 'mul', 'sdiv', 'udiv', 'srem', 'urem', 'shl', 'lshr', 'ashr', 'and', 'or', 'xor', 'icmp']);
   const commOps = new Set(['add', 'mul', 'and', 'or', 'xor']);
 
   // Track expr key -> { dest, blockLabel }
@@ -1441,7 +1882,7 @@ function runLICM(input: IRFunction): { fn: IRFunction; changed: boolean; actions
     }
   }
 
-  const pureHoistable = new Set(['add', 'sub', 'mul', 'shl', 'ashr', 'and', 'or', 'xor', 'icmp']);
+  const pureHoistable = new Set(['add', 'sub', 'mul', 'shl', 'lshr', 'ashr', 'and', 'or', 'xor', 'icmp', 'zext', 'sext', 'trunc']);
 
   for (const loop of loops) {
     const headerBlk = blockMap.get(loop.header);
@@ -1509,14 +1950,21 @@ function runDCE(input: IRFunction): { fn: IRFunction; changed: boolean; actions:
     'sub',
     'mul',
     'sdiv',
+    'udiv',
     'srem',
+    'urem',
     'shl',
+    'lshr',
     'ashr',
     'and',
     'or',
     'xor',
     'icmp',
     'phi',
+    'zext',
+    'sext',
+    'trunc',
+    'bitcast',
     'getelementptr',
   ]);
 
@@ -1725,12 +2173,429 @@ export function computeIRDiff(beforeText: string, afterText: string): IRDiffLine
   return result;
 }
 
+function runSLPVectorizer(input: IRFunction): { fn: IRFunction; changed: boolean; actions: string[] } {
+  const fn = cloneFunction(input);
+  const actions: string[] = [];
+  let changed = false;
+  let slpUid = 0;
+
+  const countUses = (blk: IRBasicBlock) => {
+    const uses = new Map<string, number>();
+    for (const b of fn.blocks) {
+      for (const inst of b.instructions) {
+        const eqIdx = inst.raw.indexOf('=');
+        const rhs = eqIdx >= 0 ? inst.raw.slice(eqIdx + 1) : inst.raw;
+        const matches = rhs.match(/%[a-zA-Z0-9_.]+/g) ?? [];
+        for (const m of matches) {
+          uses.set(m, (uses.get(m) ?? 0) + 1);
+        }
+      }
+    }
+    void blk;
+    return uses;
+  };
+
+  for (const b of fn.blocks) {
+    const instByDest = new Map<string, IRInstruction>();
+    const immutablePtrSlot = new Map<string, string>();
+    const slotStores = new Map<string, string[]>();
+
+    for (const inst of b.instructions) {
+      if (inst.dest) instByDest.set(inst.dest, inst);
+      if (inst.opcode === 'store' && inst.type === 'ptr') {
+        const arr = slotStores.get(inst.args[1]) ?? [];
+        arr.push(inst.args[0]);
+        slotStores.set(inst.args[1], arr);
+      }
+    }
+    for (const [slot, vals] of slotStores.entries()) {
+      if (vals.length === 1) {
+        immutablePtrSlot.set(slot, vals[0]);
+      }
+    }
+
+    const unwrapPtrBase = (ptrArg: string): { base: string; offset: number; gepInst?: IRInstruction } | null => {
+      const def = instByDest.get(ptrArg);
+      if (!def) {
+        return { base: ptrArg, offset: 0 };
+      }
+      if (def.opcode === 'getelementptr' && isIntLit(def.args[1])) {
+        let base = def.args[0];
+        const baseDef = instByDest.get(base);
+        if (baseDef && baseDef.opcode === 'load' && immutablePtrSlot.has(baseDef.args[0])) {
+          base = immutablePtrSlot.get(baseDef.args[0])!;
+        }
+        return { base, offset: parseInt(def.args[1], 10), gepInst: def };
+      }
+      if (def.opcode === 'load' && immutablePtrSlot.has(def.args[0])) {
+        return { base: immutablePtrSlot.get(def.args[0])!, offset: 0 };
+      }
+      return null;
+    };
+
+    const usesMap = countUses(b);
+
+    // ---------------------------------------------------------
+    // Pattern A: Associative Horizontal Reduction Tree (or / add / xor / and / mul)
+    // Example: (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ...
+    // ---------------------------------------------------------
+    const reducibleOps = new Set(['or', 'add', 'xor', 'and', 'mul']);
+    const consumedIds = new Set<string>();
+
+    for (let i = b.instructions.length - 1; i >= 0; i--) {
+      const root = b.instructions[i];
+      if (consumedIds.has(root.id) || !root.dest || !reducibleOps.has(root.opcode)) continue;
+      if (root.type?.startsWith('<')) continue; // already vectorized
+
+      const treeOp = root.opcode;
+      const wideTy = root.type ?? 'i32';
+      const leaves: string[] = [];
+      const internalInsts: IRInstruction[] = [];
+
+      const collectTree = (val: string, isRoot: boolean) => {
+        const inst = instByDest.get(val);
+        if (
+          inst &&
+          inst.opcode === treeOp &&
+          inst.args.length === 2 &&
+          (isRoot || (usesMap.get(val) ?? 0) === 1)
+        ) {
+          internalInsts.push(inst);
+          collectTree(inst.args[0], false);
+          collectTree(inst.args[1], false);
+        } else {
+          leaves.push(val);
+        }
+      };
+
+      collectTree(root.dest, true);
+      if (leaves.length < 2) continue;
+
+      interface RedLeafInfo {
+        leafVar: string;
+        shiftAmt: number;
+        castOp: string | null;
+        elemTy: string;
+        base: string;
+        offset: number;
+        ownedInsts: IRInstruction[];
+      }
+
+      const parsedLeaves: RedLeafInfo[] = [];
+      let allMatch = true;
+
+      for (const leaf of leaves) {
+        let cur = leaf;
+        const owned: IRInstruction[] = [];
+        let shiftAmt = 0;
+
+        const maybeShl = instByDest.get(cur);
+        if (
+          maybeShl &&
+          maybeShl.opcode === 'shl' &&
+          isIntLit(maybeShl.args[1]) &&
+          (usesMap.get(cur) ?? 0) === 1
+        ) {
+          shiftAmt = parseInt(maybeShl.args[1], 10);
+          owned.push(maybeShl);
+          cur = maybeShl.args[0];
+        }
+
+        let castOp: string | null = null;
+        const maybeCast = instByDest.get(cur);
+        if (
+          maybeCast &&
+          (maybeCast.opcode === 'zext' || maybeCast.opcode === 'sext') &&
+          (usesMap.get(cur) ?? 0) === 1
+        ) {
+          castOp = maybeCast.opcode;
+          owned.push(maybeCast);
+          cur = maybeCast.args[0];
+        }
+
+        const ldInst = instByDest.get(cur);
+        if (!ldInst || ldInst.opcode !== 'load' || (usesMap.get(cur) ?? 0) !== 1) {
+          allMatch = false;
+          break;
+        }
+        owned.push(ldInst);
+
+        const elemTy = ldInst.type ?? wideTy;
+        const ptrInfo = unwrapPtrBase(ldInst.args[0]);
+        if (!ptrInfo) {
+          allMatch = false;
+          break;
+        }
+        if (ptrInfo.gepInst && (usesMap.get(ptrInfo.gepInst.dest!) ?? 0) === 1) {
+          owned.push(ptrInfo.gepInst);
+        }
+
+        parsedLeaves.push({
+          leafVar: leaf,
+          shiftAmt,
+          castOp,
+          elemTy,
+          base: ptrInfo.base,
+          offset: ptrInfo.offset,
+          ownedInsts: owned,
+        });
+      }
+
+      if (!allMatch) continue;
+
+      const sorted = [...parsedLeaves].sort((a, c) => a.offset - c.offset);
+      const first = sorted[0];
+      const contiguous = sorted.every(
+        (l, idx) =>
+          l.base === first.base &&
+          l.elemTy === first.elemTy &&
+          l.castOp === first.castOp &&
+          l.offset === first.offset + idx
+      );
+      if (!contiguous) continue;
+
+      const vf = sorted.length;
+      const vecLoadTy = `<${vf} x ${first.elemTy}>`;
+      const vecWideTy = `<${vf} x ${wideTy}>`;
+      const emitted: IRInstruction[] = [];
+
+      let vecPtr = first.base;
+      if (first.offset !== 0) {
+        const gepVar = `%slp.ptr.${++slpUid}`;
+        emitted.push(
+          parseIRInstruction(
+            `${gepVar} = getelementptr inbounds ${first.elemTy}, ptr ${first.base}, i64 ${first.offset}`,
+            `SLP 连续访存基址 (${vf}-wide)`
+          )
+        );
+        vecPtr = gepVar;
+      }
+
+      const vecLdVar = `%slp.ld.${++slpUid}`;
+      const align = first.elemTy === 'i8' ? 1 : first.elemTy === 'i16' ? 2 : 4;
+      emitted.push(
+        parseIRInstruction(
+          `${vecLdVar} = load ${vecLoadTy}, ptr ${vecPtr}, align ${align}`,
+          `SLP 向量化连续访存 (${vf}x ${first.elemTy})`
+        )
+      );
+
+      let curVecVar = vecLdVar;
+      if (first.castOp && first.elemTy !== wideTy) {
+        const vecCastVar = `%slp.ext.${++slpUid}`;
+        emitted.push(
+          parseIRInstruction(
+            `${vecCastVar} = ${first.castOp} ${vecLoadTy} ${curVecVar} to ${vecWideTy}`,
+            `SLP 向量类型扩展`
+          )
+        );
+        curVecVar = vecCastVar;
+      }
+
+      if (sorted.some((l) => l.shiftAmt !== 0)) {
+        const shiftVecVar = `%slp.shl.${++slpUid}`;
+        const shiftVecConst = `<${sorted.map((l) => `${wideTy} ${l.shiftAmt}`).join(', ')}>`;
+        emitted.push(
+          parseIRInstruction(
+            `${shiftVecVar} = shl ${vecWideTy} ${curVecVar}, ${shiftVecConst}`,
+            `SLP 同构移位打包`
+          )
+        );
+        curVecVar = shiftVecVar;
+      }
+
+      const redVar = `%slp.red.${++slpUid}`;
+      const redName = `@llvm.vector.reduce.${treeOp}.v${vf}${wideTy}`;
+      emitted.push(
+        parseIRInstruction(
+          `${redVar} = call ${wideTy} ${redName}(${vecWideTy} ${curVecVar})`,
+          `SLP 水平归约树 (${treeOp} x${vf})`
+        )
+      );
+
+      for (const ii of internalInsts) consumedIds.add(ii.id);
+      for (const l of sorted) {
+        for (const oi of l.ownedInsts) consumedIds.add(oi.id);
+      }
+
+      const rootIdx = b.instructions.indexOf(root);
+      b.instructions.splice(rootIdx, 0, ...emitted);
+      b.instructions = b.instructions.filter((inst) => !consumedIds.has(inst.id));
+      replaceUses(fn, root.dest, redVar);
+
+      actions.push(
+        `SLPVectorizer 水平归约打包：将 ${vf} 路标量 load ${first.elemTy} + ${treeOp} 树向量化为 ${vecWideTy} 与 ${redName}`
+      );
+      changed = true;
+      break;
+    }
+
+    if (changed) continue;
+
+    // ---------------------------------------------------------
+    // Pattern B: Isomorphic Consecutive Store Chains
+    // Example: out[0]=a[0]+b[0]; out[1]=a[1]+b[1]; ...
+    // ---------------------------------------------------------
+    interface StoreInfo {
+      inst: IRInstruction;
+      dstBase: string;
+      dstOff: number;
+      dstGep?: IRInstruction;
+      valVar: string;
+      ty: string;
+    }
+    const stores: StoreInfo[] = [];
+    for (const inst of b.instructions) {
+      if (inst.opcode === 'store' && inst.type !== 'ptr' && !inst.type?.startsWith('<')) {
+        const ptrInfo = unwrapPtrBase(inst.args[1]);
+        if (ptrInfo) {
+          stores.push({
+            inst,
+            dstBase: ptrInfo.base,
+            dstOff: ptrInfo.offset,
+            dstGep: ptrInfo.gepInst,
+            valVar: inst.args[0],
+            ty: inst.type ?? 'i32',
+          });
+        }
+      }
+    }
+
+    if (stores.length >= 2) {
+      // Group by (dstBase, ty)
+      const byBase = new Map<string, StoreInfo[]>();
+      for (const s of stores) {
+        const k = `${s.dstBase}:${s.ty}`;
+        const arr = byBase.get(k) ?? [];
+        arr.push(s);
+        byBase.set(k, arr);
+      }
+
+      for (const group of byBase.values()) {
+        if (group.length < 2) continue;
+        const sorted = [...group].sort((a, c) => a.dstOff - c.dstOff);
+        const first = sorted[0];
+        const contiguous = sorted.every((s, idx) => s.dstOff === first.dstOff + idx);
+        if (!contiguous) continue;
+
+        const vf = sorted.length;
+        const vecTy = `<${vf} x ${first.ty}>`;
+        const binDefs = sorted.map((s) => instByDest.get(s.valVar));
+        const sameBinOp =
+          binDefs.every((d) => d && d.opcode === binDefs[0]!.opcode && ['add', 'sub', 'mul', 'and', 'or', 'xor', 'shl', 'lshr', 'ashr'].includes(d.opcode));
+
+        const buildVectorOperand = (opArgs: string[], emitted: IRInstruction[], toRemove: Set<string>): string | null => {
+          // 1) All integer literals
+          if (opArgs.every((a) => isIntLit(a))) {
+            return `<${opArgs.map((a) => `${first.ty} ${a}`).join(', ')}>`;
+          }
+          // 2) Broadcast identical scalar
+          if (opArgs.every((a) => a === opArgs[0])) {
+            return `<${opArgs.map((a) => `${first.ty} ${a}`).join(', ')}>`;
+          }
+          // 3) Consecutive loads
+          const lds = opArgs.map((a) => instByDest.get(a));
+          if (lds.every((d) => d && d.opcode === 'load')) {
+            const ptrs = lds.map((d) => unwrapPtrBase(d!.args[0]));
+            if (ptrs.every((p) => p !== null)) {
+              const sortedPtrs = ptrs as { base: string; offset: number; gepInst?: IRInstruction }[];
+              const p0 = sortedPtrs[0];
+              if (sortedPtrs.every((p, idx) => p.base === p0.base && p.offset === p0.offset + idx)) {
+                let srcPtr = p0.base;
+                if (p0.offset !== 0) {
+                  const gVar = `%slp.src.ptr.${++slpUid}`;
+                  emitted.push(
+                    parseIRInstruction(
+                      `${gVar} = getelementptr inbounds ${first.ty}, ptr ${p0.base}, i64 ${p0.offset}`,
+                      `SLP 源地址`
+                    )
+                  );
+                  srcPtr = gVar;
+                }
+                const ldVec = `%slp.vld.${++slpUid}`;
+                emitted.push(
+                  parseIRInstruction(`${ldVec} = load ${vecTy}, ptr ${srcPtr}, align 4`, `SLP 向量加载 (${vf}x ${first.ty})`)
+                );
+                for (const d of lds) toRemove.add(d!.id);
+                for (const p of sortedPtrs) {
+                  if (p.gepInst) toRemove.add(p.gepInst.id);
+                }
+                return ldVec;
+              }
+            }
+          }
+          return null;
+        };
+
+        const emitted: IRInstruction[] = [];
+        const toRemove = new Set<string>();
+        let vecToStore: string | null = null;
+
+        if (sameBinOp) {
+          const op = binDefs[0]!.opcode;
+          const lhsVec = buildVectorOperand(binDefs.map((d) => d!.args[0]), emitted, toRemove);
+          const rhsVec = buildVectorOperand(binDefs.map((d) => d!.args[1]), emitted, toRemove);
+          if (lhsVec && rhsVec) {
+            const vecRes = `%slp.vec.${++slpUid}`;
+            emitted.push(
+              parseIRInstruction(`${vecRes} = ${op} ${vecTy} ${lhsVec}, ${rhsVec}`, `SLP 同构算子向量化`)
+            );
+            vecToStore = vecRes;
+            for (const d of binDefs) toRemove.add(d!.id);
+          }
+        } else {
+          // Direct consecutive loads -> consecutive stores
+          vecToStore = buildVectorOperand(sorted.map((s) => s.valVar), emitted, toRemove);
+        }
+
+        if (vecToStore) {
+          let dstPtr = first.dstBase;
+          if (first.dstOff !== 0) {
+            const gepVar = `%slp.dst.ptr.${++slpUid}`;
+            emitted.push(
+              parseIRInstruction(
+                `${gepVar} = getelementptr inbounds ${first.ty}, ptr ${first.dstBase}, i64 ${first.dstOff}`,
+                `SLP 目标存储基址`
+              )
+            );
+            dstPtr = gepVar;
+          }
+          emitted.push(
+            parseIRInstruction(`store ${vecTy} ${vecToStore}, ptr ${dstPtr}, align 4`, `SLP 宽存储 (${vf}x ${first.ty})`)
+          );
+          for (const s of sorted) {
+            toRemove.add(s.inst.id);
+            if (s.dstGep) toRemove.add(s.dstGep.id);
+          }
+          const lastStoreIdx = b.instructions.indexOf(sorted[sorted.length - 1].inst);
+          b.instructions.splice(lastStoreIdx + 1, 0, ...emitted);
+          b.instructions = b.instructions.filter((inst) => !toRemove.has(inst.id));
+          actions.push(
+            `SLPVectorizer 种子存储合并：将 ${vf} 条连续标量 store ${first.ty} 打包为 ${vecTy} 向量流水线`
+          );
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    fn,
+    changed,
+    actions: changed
+      ? actions
+      : ['未检测到可打包的连续同构内存/算术链（需相邻 GEP 访存或同构水平归约树，建议先运行 mem2reg）'],
+  };
+}
+
 export const PASS_LABELS: Record<PassId, string> = {
   mem2reg: 'Mem2Reg (SSA 构造)',
   instcombine: 'InstCombine (代数化简)',
   sccp: 'SCCP (稀疏条件常量传播)',
   gvn: 'GVN (全局值编号)',
   licm: 'LICM (循环不变量外提)',
+  'slp-vectorizer': 'SLPVectorizer (超字级向量化)',
   simplifycfg: 'SimplifyCFG (控制流合并)',
   dce: 'DCE (死代码消除)',
   'structurize-cfg': 'Divergence + StructurizeCFG (GPU)',
@@ -1742,6 +2607,7 @@ export const PASS_LLVM_CLASS: Record<PassId, string> = {
   sccp: 'SCCPPass',
   gvn: 'GVNPass',
   licm: 'LICMPass',
+  'slp-vectorizer': 'SLPVectorizerPass',
   simplifycfg: 'SimplifyCFGPass',
   dce: 'DCEPass',
   'structurize-cfg': 'StructurizeCFGPass',
@@ -1750,19 +2616,43 @@ export const PASS_LLVM_CLASS: Record<PassId, string> = {
 export const OPT_LEVEL_PIPELINES: Record<Exclude<OptPresetFlag, 'custom'>, PassId[]> = {
   '-O0': [],
   '-O1': ['mem2reg', 'instcombine', 'simplifycfg', 'dce'],
-  '-O2': ['mem2reg', 'instcombine', 'simplifycfg', 'sccp', 'gvn', 'licm', 'simplifycfg', 'dce'],
-  '-O3': ['mem2reg', 'instcombine', 'sccp', 'gvn', 'licm', 'instcombine', 'simplifycfg', 'dce'],
+  '-O2': ['mem2reg', 'instcombine', 'simplifycfg', 'sccp', 'gvn', 'licm', 'slp-vectorizer', 'simplifycfg', 'dce'],
+  '-O3': ['mem2reg', 'instcombine', 'sccp', 'gvn', 'licm', 'slp-vectorizer', 'instcombine', 'simplifycfg', 'dce'],
 };
+
+function normalizePassToken(raw: string): PassId | null {
+  const p = raw.trim().toLowerCase().replace(/<.*>$/, '');
+  if (!p) return null;
+  if (p in PASS_LABELS) return p as PassId;
+  if (p === 'uniformity' || p === 'structurizecfg') return 'structurize-cfg';
+  if (p === 'slp' || p === 'slpvectorizer') return 'slp-vectorizer';
+  if (p === 'ipsccp') return 'sccp';
+  if (p === 'adce' || p === 'bdce') return 'dce';
+  if (p === 'early-cse') return 'gvn';
+  return null;
+}
+
+export function findUnknownPasses(cliInput: string): string[] {
+  const cleaned = cliInput.replace(/^-passes=/, '').trim();
+  if (!cleaned) return [];
+  const unknown: string[] = [];
+  for (const rawPart of cleaned.split(',')) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    if (!normalizePassToken(trimmed)) {
+      unknown.push(trimmed);
+    }
+  }
+  return unknown;
+}
 
 export function parsePassesCliFlag(cliInput: string, track: TargetTrack): PassId[] {
   const cleaned = cliInput.replace(/^-passes=/, '').trim();
   if (!cleaned) return [];
-  const validSet = new Set<string>(Object.keys(PASS_LABELS));
   const out: PassId[] = [];
   for (const rawPart of cleaned.split(',')) {
-    const p = rawPart.trim().toLowerCase();
-    if (validSet.has(p)) out.push(p as PassId);
-    else if (p === 'uniformity' || p === 'structurizecfg') out.push('structurize-cfg');
+    const norm = normalizePassToken(rawPart);
+    if (norm) out.push(norm);
   }
   if (track === 'gpu' && out.length > 0 && !out.includes('structurize-cfg')) {
     out.push('structurize-cfg');
@@ -1834,6 +2724,9 @@ export function runPassPipeline(
       case 'licm':
         result = runLICM(current);
         break;
+      case 'slp-vectorizer':
+        result = runSLPVectorizer(current);
+        break;
       case 'simplifycfg':
         result = runSimplifyCFG(current);
         break;
@@ -1867,13 +2760,62 @@ export function runPassPipeline(
 // 4. Step-by-Step SSA & Stack Interpreter / Debugger
 // =========================================================
 
+function bitWidthOfLLVMType(ty: string): number {
+  const m = ty.match(/^i(\d+)$/);
+  return m ? parseInt(m[1], 10) : 32;
+}
+
+function evalCastValue(opcode: string, val: number, srcTy: string, dstTy: string): number {
+  const srcBits = bitWidthOfLLVMType(srcTy);
+  const dstBits = bitWidthOfLLVMType(dstTy);
+  const maskBits = (v: number, bits: number, signed: boolean): number => {
+    if (bits >= 32) {
+      return signed ? (v | 0) : (v >>> 0);
+    }
+    const mask = (1 << bits) - 1;
+    const masked = v & mask;
+    if (signed) {
+      const signBit = 1 << (bits - 1);
+      return (masked & signBit) ? (masked | ~mask) : masked;
+    }
+    return masked >>> 0;
+  };
+
+  if (opcode === 'zext') {
+    const u = maskBits(val, srcBits, false);
+    return maskBits(u, dstBits, false);
+  }
+  if (opcode === 'sext') {
+    const s = maskBits(val, srcBits, true);
+    return dstBits >= 32 ? s : maskBits(s, dstBits, true);
+  }
+  if (opcode === 'trunc') {
+    return maskBits(val, dstBits, false);
+  }
+  return val;
+}
+
 export function createDebugger(fn: IRFunction, argValues: Record<string, number>): DebuggerState {
   const registers: Record<string, number | string> = {};
+  const memory: Record<string, (number | string)[]> = {};
+
   for (const p of fn.params) {
     const cleanName = p.name.startsWith('%') ? p.name : `%${p.name}`;
     const rawKey = cleanName.slice(1);
-    registers[cleanName] = argValues[rawKey] ?? argValues[p.name] ?? 4;
+    if (p.type === 'ptr') {
+      registers[cleanName] = `ptr(@arg.${rawKey}[0])`;
+      const defaultBytes = [0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0];
+      const hasCustom = [0, 1, 2, 3, 4, 5, 6, 7].some(
+        (idx) => argValues[`${rawKey}[${idx}]`] !== undefined
+      );
+      memory[`@arg.${rawKey}`] = hasCustom
+        ? [0, 1, 2, 3, 4, 5, 6, 7].map((idx) => argValues[`${rawKey}[${idx}]`] ?? 0)
+        : defaultBytes;
+    } else {
+      registers[cleanName] = argValues[rawKey] ?? argValues[p.name] ?? 4;
+    }
   }
+
   return {
     status: 'paused',
     currentBlock: fn.blocks[0]?.label ?? 'entry',
@@ -1881,7 +2823,7 @@ export function createDebugger(fn: IRFunction, argValues: Record<string, number>
     instIndex: 0,
     stepCount: 0,
     registers,
-    memory: {},
+    memory,
     sharedMemory: { '@shared_buf': [0, 0, 0, 0] },
     returnValue: null,
     trace: [],
@@ -1892,11 +2834,65 @@ function resolveVal(valStr: string, registers: Record<string, number | string>):
   const s = valStr.trim();
   if (s === 'true') return 1;
   if (s === 'false') return 0;
-  if (s === 'undef' || s === 'poison') return 0;
+  if (s === 'undef' || s === 'poison' || s === 'null') return 0;
   if (/^-?\d+$/.test(s)) return parseInt(s, 10);
   const v = registers[s];
   if (typeof v === 'number') return v;
   return 0;
+}
+
+function resolveAnyVal(valStr: string, registers: Record<string, number | string>): number | string {
+  const s = valStr.trim();
+  if (s === 'true') return 1;
+  if (s === 'false') return 0;
+  if (s === 'undef' || s === 'poison' || s === 'null') return 0;
+  if (/^-?\d+$/.test(s)) return parseInt(s, 10);
+  if (registers[s] !== undefined) return registers[s];
+  return 0;
+}
+
+function resolvePtrLoc(
+  ptrArg: string,
+  registers: Record<string, number | string>
+): { base: string; index: number } {
+  const regVal = registers[ptrArg];
+  const ref = typeof regVal === 'string' ? regVal : ptrArg;
+  const arrMatch = ref.match(/^ptr\(([^[\]]+)\[(\d+)\]\)$/);
+  if (arrMatch) {
+    return { base: arrMatch[1], index: parseInt(arrMatch[2], 10) };
+  }
+  const slotMatch = ref.match(/^ptr\(([^)]+)\)$/);
+  if (slotMatch) {
+    return { base: slotMatch[1], index: 0 };
+  }
+  return { base: ptrArg, index: 0 };
+}
+
+function parseVecSpec(ty?: string): { lanes: number; elemTy: string } | null {
+  if (!ty) return null;
+  const m = ty.trim().match(/^<(\d+)\s*x\s*([^>]+)>$/);
+  if (!m) return null;
+  return { lanes: parseInt(m[1], 10), elemTy: m[2].trim() };
+}
+
+function resolveVecVal(arg: string, registers: Record<string, number | string>): number[] | null {
+  const s = arg.trim();
+  if (s.startsWith('<') && s.endsWith('>')) {
+    const inner = s.slice(1, -1).trim();
+    const parts = inner.split(',').map((p) => {
+      const toks = p.trim().split(/\s+/);
+      return parseInt(toks[toks.length - 1], 10) || 0;
+    });
+    return parts;
+  }
+  const rv = registers[s];
+  if (typeof rv === 'string' && rv.startsWith('vec[') && rv.endsWith(']')) {
+    return rv
+      .slice(4, -1)
+      .split(',')
+      .map((x) => parseInt(x.trim(), 10) || 0);
+  }
+  return null;
 }
 
 export function stepDebugger(
@@ -1935,31 +2931,98 @@ export function stepDebugger(
   if (inst.opcode === 'alloca' && inst.dest) {
     nextMemory[inst.dest] = [0];
     nextRegisters[inst.dest] = `ptr(${inst.dest})`;
-    note = `在栈帧分配槽位 ${inst.dest}`;
+    note = `在栈帧分配槽位 ${inst.dest} (${inst.type || 'i32'})`;
   } else if (inst.opcode === 'store') {
-    const val = resolveVal(inst.args[0], nextRegisters);
-    const ptr = inst.args[1];
-    nextMemory[ptr] = [val];
-    note = `写入内存 ${ptr} <- ${val}`;
+    const loc = resolvePtrLoc(inst.args[1], nextRegisters);
+    const vecSpec = parseVecSpec(inst.type);
+    const vecVals = vecSpec ? resolveVecVal(inst.args[0], nextRegisters) : null;
+    if (vecSpec && vecVals) {
+      const buf = [...(nextMemory[loc.base] ?? [0])];
+      for (let lane = 0; lane < vecSpec.lanes; lane++) {
+        buf[loc.index + lane] = vecVals[lane] ?? 0;
+      }
+      nextMemory[loc.base] = buf;
+      note = `向量写入内存 ${loc.base}[${loc.index}..${loc.index + vecSpec.lanes - 1}] <- [${vecVals.join(', ')}]`;
+    } else {
+      const val = resolveAnyVal(inst.args[0], nextRegisters);
+      const buf = [...(nextMemory[loc.base] ?? [0])];
+      buf[loc.index] = val;
+      nextMemory[loc.base] = buf;
+      note = `写入内存 ${loc.base}[${loc.index}] <- ${val}`;
+    }
   } else if (inst.opcode === 'load' && inst.dest) {
-    const ptr = inst.args[0];
-    const loaded = nextMemory[ptr]?.[0] ?? 0;
-    nextRegisters[inst.dest] = loaded;
-    note = `读取内存 ${ptr} -> ${inst.dest} = ${loaded}`;
+    const loc = resolvePtrLoc(inst.args[0], nextRegisters);
+    const vecSpec = parseVecSpec(inst.type);
+    if (vecSpec) {
+      const loadedVec: number[] = [];
+      for (let lane = 0; lane < vecSpec.lanes; lane++) {
+        const rawV = nextMemory[loc.base]?.[loc.index + lane] ?? 0;
+        let numV = typeof rawV === 'number' ? rawV : 0;
+        if (vecSpec.elemTy === 'i8') numV &= 0xff;
+        else if (vecSpec.elemTy === 'i16') numV &= 0xffff;
+        loadedVec.push(numV);
+      }
+      nextRegisters[inst.dest] = `vec[${loadedVec.join(', ')}]`;
+      note = `向量读取 ${loc.base}[${loc.index}..${loc.index + vecSpec.lanes - 1}] -> ${inst.dest} = <${loadedVec.join(', ')}>`;
+    } else {
+      let loaded: number | string = nextMemory[loc.base]?.[loc.index] ?? 0;
+      if (typeof loaded === 'number') {
+        if (inst.type === 'i8') loaded = loaded & 0xff;
+        else if (inst.type === 'i16') loaded = loaded & 0xffff;
+        else if (inst.type === 'i1') loaded = loaded & 1;
+      }
+      nextRegisters[inst.dest] = loaded;
+      const hexTag = typeof loaded === 'number' && inst.type === 'i8' ? ` (0x${(loaded & 0xff).toString(16).padStart(2, '0')})` : '';
+      note = `读取内存 ${loc.base}[${loc.index}] -> ${inst.dest} = ${loaded}${hexTag}`;
+    }
+  } else if (inst.opcode === 'getelementptr' && inst.dest) {
+    const baseLoc = resolvePtrLoc(inst.args[0], nextRegisters);
+    const idx = resolveVal(inst.args[1] ?? '0', nextRegisters);
+    const newIdx = Math.max(0, baseLoc.index + idx);
+    nextRegisters[inst.dest] = `ptr(${baseLoc.base}[${newIdx}])`;
+    note = `GEP 指针偏移 ${baseLoc.base}[${baseLoc.index} + ${idx}] -> ${inst.dest} = ptr(${baseLoc.base}[${newIdx}])`;
   } else if (inst.opcode === 'phi' && inst.dest && inst.phiPairs) {
     const match = inst.phiPairs.find((p) => p.label === state.prevBlock) ?? inst.phiPairs[0];
-    const resolved = match ? resolveVal(match.val, nextRegisters) : 0;
+    const resolved = match ? resolveAnyVal(match.val, nextRegisters) : 0;
     nextRegisters[inst.dest] = resolved;
     note = `Phi 依据前驱 %${state.prevBlock ?? '?'} 取值 ${match?.val ?? '0'} -> ${inst.dest} = ${resolved}`;
   } else if (
     inst.dest &&
-    ['add', 'sub', 'mul', 'sdiv', 'srem', 'shl', 'ashr', 'and', 'or', 'xor'].includes(inst.opcode)
+    ['add', 'sub', 'mul', 'sdiv', 'udiv', 'srem', 'urem', 'shl', 'lshr', 'ashr', 'and', 'or', 'xor'].includes(inst.opcode)
   ) {
-    const a = resolveVal(inst.args[0], nextRegisters);
-    const b = resolveVal(inst.args[1], nextRegisters);
-    const res = evalConstBinary(inst.opcode, a, b) ?? 0;
-    nextRegisters[inst.dest] = res;
-    note = `${inst.opcode}(${a}, ${b}) -> ${inst.dest} = ${res}`;
+    const vecSpec = parseVecSpec(inst.type);
+    const va = resolveVecVal(inst.args[0], nextRegisters);
+    const vb = resolveVecVal(inst.args[1], nextRegisters);
+    if (vecSpec && (va || vb)) {
+      const lanes = vecSpec.lanes;
+      const aArr = va ?? Array(lanes).fill(resolveVal(inst.args[0], nextRegisters));
+      const bArr = vb ?? Array(lanes).fill(resolveVal(inst.args[1], nextRegisters));
+      const outArr = Array.from({ length: lanes }, (_, k) => evalConstBinary(inst.opcode, aArr[k] ?? 0, bArr[k] ?? 0) ?? 0);
+      nextRegisters[inst.dest] = `vec[${outArr.join(', ')}]`;
+      note = `向量 ${inst.opcode} -> ${inst.dest} = <${outArr.join(', ')}>`;
+    } else {
+      const a = resolveVal(inst.args[0], nextRegisters);
+      const b = resolveVal(inst.args[1], nextRegisters);
+      const res = evalConstBinary(inst.opcode, a, b) ?? 0;
+      nextRegisters[inst.dest] = res;
+      note = `${inst.opcode}(${a}, ${b}) -> ${inst.dest} = ${res} (0x${(res >>> 0).toString(16)})`;
+    }
+  } else if (inst.dest && ['zext', 'sext', 'trunc', 'bitcast'].includes(inst.opcode)) {
+    const dstVec = parseVecSpec(inst.type);
+    const srcVecSpec = parseVecSpec(inst.args[1]);
+    const va = resolveVecVal(inst.args[0], nextRegisters);
+    if (dstVec && va) {
+      const outArr = va.map((v) =>
+        evalCastValue(inst.opcode, v, srcVecSpec?.elemTy ?? 'i8', dstVec.elemTy)
+      );
+      nextRegisters[inst.dest] = `vec[${outArr.join(', ')}]`;
+      note = `向量 ${inst.opcode} -> ${inst.dest} = <${outArr.join(', ')}>`;
+    } else {
+      const srcVal = resolveVal(inst.args[0], nextRegisters);
+      const res = evalCastValue(inst.opcode, srcVal, inst.args[1] ?? 'i8', inst.type ?? 'i32');
+      nextRegisters[inst.dest] = res;
+      note = `${inst.opcode} ${inst.args[1] ?? ''} -> ${inst.type ?? 'i32'}: ${inst.dest} = ${res}`;
+    }
   } else if (inst.dest && inst.opcode === 'icmp' && inst.pred) {
     const a = resolveVal(inst.args[0], nextRegisters);
     const b = resolveVal(inst.args[1], nextRegisters);
@@ -1967,13 +3030,23 @@ export function stepDebugger(
     nextRegisters[inst.dest] = res;
     note = `icmp ${inst.pred}(${a}, ${b}) -> ${inst.dest} = ${res ? 'true(1)' : 'false(0)'}`;
   } else if (inst.opcode === 'call' && inst.dest) {
-    if (inst.raw.includes('tid.x')) {
+    const fnCalled = inst.args[0] ?? '';
+    const redMatch = fnCalled.match(/^llvm\.vector\.reduce\.(add|mul|or|and|xor)\./);
+    if (redMatch) {
+      const redOp = redMatch[1];
+      const argTokens = (inst.args[1] ?? '').trim().split(/\s+/);
+      const vecArgName = argTokens[argTokens.length - 1] ?? '';
+      const vecVals = resolveVecVal(vecArgName, nextRegisters) ?? [0];
+      const acc = vecVals.slice(1).reduce((a, b) => evalConstBinary(redOp, a, b) ?? a, vecVals[0] ?? 0);
+      nextRegisters[inst.dest] = acc;
+      note = `向量水平归约 ${redOp}(<${vecVals.join(', ')}>) -> ${inst.dest} = ${acc} (0x${(acc >>> 0).toString(16)})`;
+    } else if (inst.raw.includes('tid.x')) {
       const tidVal = argValues.tid ?? 3;
       nextRegisters[inst.dest] = tidVal;
       note = `读取 GPU 线程内置寄存器 threadIdx.x = ${tidVal}`;
     } else {
       nextRegisters[inst.dest] = 0;
-      note = `调用 @${inst.args[0] ?? 'fn'}`;
+      note = `调用 @${fnCalled || 'fn'}`;
     }
   } else if (inst.opcode === 'br') {
     nextPrevBlock = state.currentBlock;
@@ -1989,7 +3062,10 @@ export function stepDebugger(
   } else if (inst.opcode === 'ret') {
     returnValue = inst.type === 'void' ? 'void' : resolveVal(inst.args[0] ?? '0', nextRegisters);
     nextStatus = 'finished';
-    note = `函数返回 ${returnValue}`;
+    note =
+      typeof returnValue === 'number'
+        ? `函数返回 ${returnValue} (0x${(returnValue >>> 0).toString(16)})`
+        : `函数返回 ${returnValue}`;
   } else {
     note = `执行 ${inst.opcode}`;
   }
@@ -2069,48 +3145,189 @@ export function lowerToTargetAssembly(fn: IRFunction, track: TargetTrack): {
 
     let stackOffset = 0;
     const slotOffsets = new Map<string, number>();
+    const gepOffsets = new Map<string, { baseReg: string; immOffset: number }>();
+    const zeroExtendedRegs = new Set<string>();
+
+    const allocVecReg = (irName: string) => {
+      if (regMap.has(irName)) return regMap.get(irName)!;
+      const vregs = ['v0', 'v2', 'v4', 'v6', 'v8'];
+      const chosen = vregs[regIdx % vregs.length];
+      regIdx++;
+      regMap.set(irName, chosen);
+      return chosen;
+    };
 
     for (const b of fn.blocks) {
       lines.push(`.${b.label}:`);
       for (const inst of b.instructions) {
         if (inst.opcode === 'alloca' && inst.dest) {
           slotOffsets.set(inst.dest, stackOffset);
-          stackOffset += 4;
+          stackOffset += inst.type === 'ptr' ? 8 : 4;
           lines.push(`  # FrameIndex <fi#${slotOffsets.get(inst.dest)! / 4}> 分配至 sp+${slotOffsets.get(inst.dest)}`);
-        } else if (inst.opcode === 'store') {
-          const val = isIntLit(inst.args[0]) ? inst.args[0] : allocCpuReg(inst.args[0]);
-          const off = slotOffsets.get(inst.args[1]) ?? 0;
-          if (isIntLit(inst.args[0])) {
-            lines.push(`  li    t6, ${val}`);
-            lines.push(`  sw    t6, ${off}(sp)`);
+        } else if (inst.opcode === 'getelementptr' && inst.dest) {
+          const baseReg = allocCpuReg(inst.args[0]);
+          const scale = inst.type === 'i8' ? 1 : inst.type === 'i16' ? 2 : inst.type === 'i64' || inst.type === 'ptr' ? 8 : 4;
+          if (isIntLit(inst.args[1])) {
+            const imm = Number(inst.args[1]) * scale;
+            gepOffsets.set(inst.dest, { baseReg, immOffset: imm });
+            lines.push(`  # GEP 寻址折叠: ${inst.dest} -> ${imm}(${baseReg})`);
           } else {
-            lines.push(`  sw    ${val}, ${off}(sp)`);
+            const idxReg = allocCpuReg(inst.args[1]);
+            const rd = allocCpuReg(inst.dest);
+            if (scale > 1) {
+              const shift = Math.log2(scale);
+              lines.push(`  slli  t6, ${idxReg}, ${shift}`);
+              lines.push(`  add   ${rd}, ${baseReg}, t6`);
+            } else {
+              lines.push(`  add   ${rd}, ${baseReg}, ${idxReg}`);
+            }
+          }
+        } else if (inst.opcode === 'store') {
+          const vecSpec = parseVecSpec(inst.type);
+          const gep = gepOffsets.get(inst.args[1]);
+          const base = gep ? gep.baseReg : allocCpuReg(inst.args[1]);
+          if (vecSpec) {
+            const vs = allocVecReg(inst.args[0]);
+            const sew = vecSpec.elemTy === 'i8' ? 'e8' : vecSpec.elemTy === 'i16' ? 'e16' : 'e32';
+            const vse = vecSpec.elemTy === 'i8' ? 'vse8.v' : vecSpec.elemTy === 'i16' ? 'vse16.v' : 'vse32.v';
+            lines.push(`  vsetivli zero, ${vecSpec.lanes}, ${sew}, m1, ta, ma`);
+            lines.push(`  ${vse.padEnd(6)} ${vs}, (${base})`);
+          } else {
+            const val = isIntLit(inst.args[0]) ? inst.args[0] : allocCpuReg(inst.args[0]);
+            const storeOp =
+              inst.type === 'i8' ? 'sb' : inst.type === 'i16' ? 'sh' : inst.type === 'ptr' || inst.type === 'i64' ? 'sd' : 'sw';
+            const target = gep
+              ? `${gep.immOffset}(${gep.baseReg})`
+              : slotOffsets.has(inst.args[1])
+                ? `${slotOffsets.get(inst.args[1])}(sp)`
+                : `0(${allocCpuReg(inst.args[1])})`;
+            if (isIntLit(inst.args[0])) {
+              lines.push(`  li    t6, ${val}`);
+              lines.push(`  ${storeOp.padEnd(5)} t6, ${target}`);
+            } else {
+              lines.push(`  ${storeOp.padEnd(5)} ${val}, ${target}`);
+            }
           }
         } else if (inst.opcode === 'load' && inst.dest) {
+          const vecSpec = parseVecSpec(inst.type);
+          if (vecSpec) {
+            const vd = allocVecReg(inst.dest);
+            const gep = gepOffsets.get(inst.args[0]);
+            const base = gep ? gep.baseReg : allocCpuReg(inst.args[0]);
+            const sew = vecSpec.elemTy === 'i8' ? 'e8' : vecSpec.elemTy === 'i16' ? 'e16' : 'e32';
+            const vle = vecSpec.elemTy === 'i8' ? 'vle8.v' : vecSpec.elemTy === 'i16' ? 'vle16.v' : 'vle32.v';
+            lines.push(`  vsetivli zero, ${vecSpec.lanes}, ${sew}, m1, ta, ma   # RVV Vector Config`);
+            lines.push(`  ${vle.padEnd(6)} ${vd}, (${base})`);
+          } else {
+            const rd = allocCpuReg(inst.dest);
+            const loadOp =
+              inst.type === 'i8' ? 'lbu' : inst.type === 'i16' ? 'lhu' : inst.type === 'ptr' || inst.type === 'i64' ? 'ld' : 'lw';
+            const gep = gepOffsets.get(inst.args[0]);
+            const src = gep
+              ? `${gep.immOffset}(${gep.baseReg})`
+              : slotOffsets.has(inst.args[0])
+                ? `${slotOffsets.get(inst.args[0])}(sp)`
+                : `0(${allocCpuReg(inst.args[0])})`;
+            lines.push(`  ${loadOp.padEnd(5)} ${rd}, ${src}`);
+            if (inst.type === 'i8' || inst.type === 'i16') {
+              zeroExtendedRegs.add(inst.dest);
+            }
+          }
+        } else if (inst.dest && ['zext', 'sext', 'trunc', 'bitcast'].includes(inst.opcode)) {
+          const dstVec = parseVecSpec(inst.type);
+          if (dstVec) {
+            const vs = allocVecReg(inst.args[0]);
+            const vd = allocVecReg(inst.dest);
+            const sew = dstVec.elemTy === 'i64' ? 'e64' : 'e32';
+            lines.push(`  vsetivli zero, ${dstVec.lanes}, ${sew}, m2, ta, ma`);
+            lines.push(`  ${inst.opcode === 'sext' ? 'vsext.vf4' : 'vzext.vf4'} ${vd}, ${vs}`);
+          } else {
+            const srcName = inst.args[0];
+            const rs = allocCpuReg(srcName);
+            if (inst.opcode === 'zext' && zeroExtendedRegs.has(srcName)) {
+              regMap.set(inst.dest, rs);
+              lines.push(`  # zext ${inst.args[1] || 'i8'} -> ${inst.type || 'i32'}: 已由 lbu/lhu 隐式零扩展，${inst.dest} 复用 ${rs}`);
+            } else if (inst.opcode === 'zext' && inst.args[1] === 'i8') {
+              const rd = allocCpuReg(inst.dest);
+              lines.push(`  andi  ${rd}, ${rs}, 255`);
+            } else {
+              regMap.set(inst.dest, rs);
+              lines.push(`  # ${inst.opcode} ${inst.args[1] || ''} -> ${inst.type || 'i32'}: ${inst.dest} 映射 ${rs}`);
+            }
+          }
+        } else if (inst.opcode === 'call' && inst.dest && inst.args[0]?.startsWith('llvm.vector.reduce.')) {
+          const redOp = inst.args[0].split('.')[3] ?? 'or';
+          const redMap: Record<string, string> = {
+            or: 'vredor.vs',
+            add: 'vredsum.vs',
+            and: 'vredand.vs',
+            xor: 'vredxor.vs',
+          };
+          const argToks = (inst.args[1] ?? '').trim().split(/\s+/);
+          const vs = allocVecReg(argToks[argToks.length - 1] ?? '');
           const rd = allocCpuReg(inst.dest);
-          const off = slotOffsets.get(inst.args[0]) ?? 0;
-          lines.push(`  lw    ${rd}, ${off}(sp)`);
-        } else if (inst.dest && ['add', 'sub', 'mul', 'shl'].includes(inst.opcode)) {
-          const rd = allocCpuReg(inst.dest);
-          const r1 = isIntLit(inst.args[0]) ? inst.args[0] : allocCpuReg(inst.args[0]);
-          const r2 = isIntLit(inst.args[1]) ? inst.args[1] : allocCpuReg(inst.args[1]);
-          const riscvOp =
-            inst.opcode === 'add'
-              ? isIntLit(inst.args[1])
-                ? 'addi'
-                : 'add'
-              : inst.opcode === 'shl'
-                ? isIntLit(inst.args[1])
-                  ? 'slli'
-                  : 'sll'
-                : inst.opcode;
-          lines.push(`  ${riscvOp.padEnd(5)} ${rd}, ${r1}, ${r2}`);
+          lines.push(`  vmv.s.x v31, zero`);
+          lines.push(`  ${(redMap[redOp] || 'vredor.vs').padEnd(10)} v31, ${vs}, v31`);
+          lines.push(`  vmv.x.s ${rd}, v31`);
+        } else if (
+          inst.dest &&
+          ['add', 'sub', 'mul', 'sdiv', 'udiv', 'srem', 'urem', 'shl', 'lshr', 'ashr', 'and', 'or', 'xor'].includes(inst.opcode)
+        ) {
+          const vecSpec = parseVecSpec(inst.type);
+          if (vecSpec) {
+            const vd = allocVecReg(inst.dest);
+            const vs1 = allocVecReg(inst.args[0]);
+            const sew = vecSpec.elemTy === 'i8' ? 'e8' : vecSpec.elemTy === 'i16' ? 'e16' : 'e32';
+            const rvvMap: Record<string, string> = {
+              add: 'vadd.vv',
+              sub: 'vsub.vv',
+              mul: 'vmul.vv',
+              shl: 'vsll.vv',
+              lshr: 'vsrl.vv',
+              ashr: 'vsra.vv',
+              and: 'vand.vv',
+              or: 'vor.vv',
+              xor: 'vxor.vv',
+            };
+            if (inst.args[1].startsWith('<')) {
+              const vConst = allocVecReg(`const_${inst.id}`);
+              lines.push(`  # 加载常量向量 ${inst.args[1]} -> ${vConst}`);
+              lines.push(`  vsetivli zero, ${vecSpec.lanes}, ${sew}, m2, ta, ma`);
+              lines.push(`  ${(rvvMap[inst.opcode] || 'vadd.vv').padEnd(8)} ${vd}, ${vs1}, ${vConst}`);
+            } else {
+              const vs2 = allocVecReg(inst.args[1]);
+              lines.push(`  vsetivli zero, ${vecSpec.lanes}, ${sew}, m2, ta, ma`);
+              lines.push(`  ${(rvvMap[inst.opcode] || 'vadd.vv').padEnd(8)} ${vd}, ${vs1}, ${vs2}`);
+            }
+          } else {
+            const rd = allocCpuReg(inst.dest);
+            const r1 = isIntLit(inst.args[0]) ? inst.args[0] : allocCpuReg(inst.args[0]);
+            const r2 = isIntLit(inst.args[1]) ? inst.args[1] : allocCpuReg(inst.args[1]);
+            const imm2 = isIntLit(inst.args[1]);
+            const riscvOpMap: Record<string, string> = {
+              add: imm2 ? 'addi' : 'add',
+              sub: 'sub',
+              mul: 'mul',
+              sdiv: 'divw',
+              udiv: 'divuw',
+              srem: 'remw',
+              urem: 'remuw',
+              shl: imm2 ? 'slli' : 'sll',
+              lshr: imm2 ? 'srli' : 'srl',
+              ashr: imm2 ? 'srai' : 'sra',
+              and: imm2 ? 'andi' : 'and',
+              or: imm2 ? 'ori' : 'or',
+              xor: imm2 ? 'xori' : 'xor',
+            };
+            const riscvOp = riscvOpMap[inst.opcode] || inst.opcode;
+            lines.push(`  ${riscvOp.padEnd(5)} ${rd}, ${r1}, ${r2}`);
+          }
         } else if (inst.opcode === 'icmp' && inst.dest) {
           const rd = allocCpuReg(inst.dest);
           const r1 = isIntLit(inst.args[0]) ? inst.args[0] : allocCpuReg(inst.args[0]);
           const r2 = isIntLit(inst.args[1]) ? inst.args[1] : allocCpuReg(inst.args[1]);
           lines.push(`  # ICMP(${inst.pred}) -> SetCC`);
-          lines.push(`  slt   ${rd}, ${r1}, ${r2}`);
+          lines.push(`  ${inst.pred?.startsWith('u') ? 'sltu' : 'slt'}  ${rd}, ${r1}, ${r2}`);
         } else if (inst.opcode === 'phi' && inst.dest) {
           const rd = allocCpuReg(inst.dest);
           lines.push(`  # PhiElimination: ${inst.dest} 分配至物理寄存器 ${rd}`);
@@ -2138,14 +3355,14 @@ export function lowerToTargetAssembly(fn: IRFunction, track: TargetTrack): {
 
     const targetInstCount = lines.filter((l) => l.startsWith('  ') && !l.trim().startsWith('#')).length;
     return {
-      targetName: 'RISC-V 64 (RV64IM) CPU',
+      targetName: 'RISC-V 64 (RV64IM + RVV 1.0) CPU',
       lines,
       metrics: {
         irInstCount,
         allocaCount,
         phiCount,
         targetInstCount,
-        regSummary: `${Math.max(1, regMap.size)} 个通用标量寄存器 (GPR)`,
+        regSummary: `${Math.max(1, regMap.size)} 个标量/向量寄存器 (GPR + RVV)`,
       },
     };
   } else {
@@ -2165,13 +3382,19 @@ export function lowerToTargetAssembly(fn: IRFunction, track: TargetTrack): {
     };
     fn.params.forEach((p) => {
       const name = p.name.startsWith('%') ? p.name : `%${p.name}`;
-      regMap.set(name, `%s${sgprCount++}`);
+      regMap.set(name, p.type === 'ptr' ? `%rd${sgprCount++}` : `%s${sgprCount++}`);
     });
 
     lines.push(`.visible .entry ${fn.name}(`);
-    lines.push(`  .param .u32 param_0`);
+    const paramDecls = fn.params.length > 0
+      ? fn.params.map((p, idx) => `  .param ${p.type === 'ptr' ? '.u64' : '.u32'} param_${idx}${idx < fn.params.length - 1 ? ',' : ''}`)
+      : [`  .param .u32 param_0`];
+    lines.push(...paramDecls);
     lines.push(`) {`);
     lines.push(`  .reg .pred %p<4>;`);
+
+    const gpuGepMap = new Map<string, string>();
+    const localAllocas = new Set<string>();
 
     for (const b of fn.blocks) {
       lines.push(`$L__BB_${b.label}:`);
@@ -2180,18 +3403,82 @@ export function lowerToTargetAssembly(fn: IRFunction, track: TargetTrack): {
           const rd = allocGpuReg(inst.dest, false);
           lines.push(`  mov.u32     ${rd}, %tid.x;           // VGPR: SIMT 线程私有通道`);
         } else if (inst.opcode === 'alloca' && inst.dest) {
+          localAllocas.add(inst.dest);
           lines.push(`  .local .align 4 .b8 ${inst.dest}[4]; // 警告: Local Mem 溢写极慢！建议 Mem2Reg`);
+        } else if (inst.opcode === 'getelementptr' && inst.dest) {
+          const base = allocGpuReg(inst.args[0], inst.isUniform ?? true);
+          const scale = inst.type === 'i8' ? 1 : inst.type === 'i16' ? 2 : inst.type === 'i64' || inst.type === 'ptr' ? 8 : 4;
+          if (isIntLit(inst.args[1])) {
+            const off = Number(inst.args[1]) * scale;
+            gpuGepMap.set(inst.dest, `${base}+${off}`);
+            lines.push(`  // GEP 地址偏移合并: [${base}+${off}]`);
+          } else {
+            const rd = allocGpuReg(inst.dest, inst.isUniform);
+            const idx = allocGpuReg(inst.args[1], inst.isUniform);
+            lines.push(`  mad.wide.s32 ${rd}, ${idx}, ${scale}, ${base};`);
+          }
         } else if (inst.opcode === 'store') {
+          const vecSpec = parseVecSpec(inst.type);
           const val = isIntLit(inst.args[0]) ? inst.args[0] : allocGpuReg(inst.args[0], inst.isUniform);
-          lines.push(`  st.local.u32 [${inst.args[1]}], ${val};`);
+          if (localAllocas.has(inst.args[1])) {
+            lines.push(`  st.local.u32 [${inst.args[1]}], ${val};`);
+          } else {
+            const addr = gpuGepMap.get(inst.args[1]) ?? allocGpuReg(inst.args[1], inst.isUniform);
+            const elem = vecSpec ? vecSpec.elemTy : inst.type;
+            const ptxTy = elem === 'i8' ? 'u8' : elem === 'i16' ? 'u16' : 'u32';
+            const vecPrefix = vecSpec ? `v${vecSpec.lanes}.` : '';
+            lines.push(`  st.global.${vecPrefix}${ptxTy} [${addr}], ${val};`);
+          }
         } else if (inst.opcode === 'load' && inst.dest) {
+          const vecSpec = parseVecSpec(inst.type);
           const rd = allocGpuReg(inst.dest, inst.isUniform);
-          lines.push(`  ld.local.u32 ${rd}, [${inst.args[0]}];`);
-        } else if (inst.dest && ['add', 'sub', 'mul', 'shl'].includes(inst.opcode)) {
+          if (localAllocas.has(inst.args[0])) {
+            lines.push(`  ld.local.u32 ${rd}, [${inst.args[0]}];`);
+          } else {
+            const addr = gpuGepMap.get(inst.args[0]) ?? allocGpuReg(inst.args[0], inst.isUniform);
+            const elem = vecSpec ? vecSpec.elemTy : inst.type;
+            const ptxTy = elem === 'i8' ? 'u8' : elem === 'i16' ? 'u16' : 'u32';
+            const vecPrefix = vecSpec ? `v${vecSpec.lanes}.` : '';
+            lines.push(`  ld.global.${vecPrefix}${ptxTy} ${rd}, [${addr}];`);
+          }
+        } else if (inst.dest && ['zext', 'sext', 'trunc', 'bitcast'].includes(inst.opcode)) {
+          const rs = allocGpuReg(inst.args[0], inst.isUniform);
+          const rd = allocGpuReg(inst.dest, inst.isUniform);
+          const dstVec = parseVecSpec(inst.type);
+          const dstElem = dstVec ? dstVec.elemTy : inst.type;
+          const srcVec = parseVecSpec(inst.args[1]);
+          const srcElem = srcVec ? srcVec.elemTy : inst.args[1];
+          const dstPtx = dstElem === 'i64' ? 'u64' : dstElem === 'i8' ? 'u8' : 'u32';
+          const srcPtx = srcElem === 'i8' ? 'u8' : srcElem === 'i16' ? 'u16' : 'u32';
+          lines.push(`  cvt.${dstPtx}.${srcPtx} ${rd}, ${rs};`);
+        } else if (inst.opcode === 'call' && inst.dest && inst.args[0]?.startsWith('llvm.vector.reduce.')) {
+          const rd = allocGpuReg(inst.dest, inst.isUniform);
+          const redOp = inst.args[0].split('.')[3] ?? 'or';
+          lines.push(`  // SLP Intra-Thread Vector Reduce (${redOp}) -> 标量寄存器 ${rd}`);
+          lines.push(`  prmt.b32    ${rd}, ${rd}, 0, 0x3210;`);
+        } else if (
+          inst.dest &&
+          ['add', 'sub', 'mul', 'sdiv', 'udiv', 'srem', 'urem', 'shl', 'lshr', 'ashr', 'and', 'or', 'xor'].includes(inst.opcode)
+        ) {
           const rd = allocGpuReg(inst.dest, inst.isUniform);
           const r1 = isIntLit(inst.args[0]) ? inst.args[0] : allocGpuReg(inst.args[0], inst.isUniform);
           const r2 = isIntLit(inst.args[1]) ? inst.args[1] : allocGpuReg(inst.args[1], inst.isUniform);
-          const ptxOp = inst.opcode === 'mul' ? 'mul.lo.s32' : `${inst.opcode}.s32`;
+          const ptxOpMap: Record<string, string> = {
+            add: 'add.s32',
+            sub: 'sub.s32',
+            mul: 'mul.lo.s32',
+            sdiv: 'div.s32',
+            udiv: 'div.u32',
+            srem: 'rem.s32',
+            urem: 'rem.u32',
+            shl: 'shl.b32',
+            lshr: 'shr.u32',
+            ashr: 'shr.s32',
+            and: 'and.b32',
+            or: 'or.b32',
+            xor: 'xor.b32',
+          };
+          const ptxOp = ptxOpMap[inst.opcode] || `${inst.opcode}.s32`;
           lines.push(`  ${ptxOp.padEnd(11)} ${rd}, ${r1}, ${r2};`);
         } else if (inst.opcode === 'icmp' && inst.dest) {
           const r1 = isIntLit(inst.args[0]) ? inst.args[0] : allocGpuReg(inst.args[0], inst.isUniform);
@@ -2213,7 +3500,7 @@ export function lowerToTargetAssembly(fn: IRFunction, track: TargetTrack): {
     }
     lines.push(`}`);
 
-    const targetInstCount = lines.filter((l) => l.startsWith('  ') && !l.trim().startsWith('.')).length;
+    const targetInstCount = lines.filter((l) => l.startsWith('  ') && !l.trim().startsWith('.') && !l.trim().startsWith('//')).length;
     return {
       targetName: 'GPU NVPTX / AMDGPU SIMT',
       lines,

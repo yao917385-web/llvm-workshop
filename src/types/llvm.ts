@@ -110,6 +110,7 @@ export type PassId =
   | 'sccp'
   | 'gvn'
   | 'licm'
+  | 'slp-vectorizer'
   | 'simplifycfg'
   | 'dce'
   | 'structurize-cfg';
@@ -202,7 +203,7 @@ export interface DebuggerState {
   instIndex: number;
   stepCount: number;
   registers: Record<string, number | string>;
-  memory: Record<string, number[]>;
+  memory: Record<string, (number | string)[]>;
   sharedMemory: Record<string, number[]>;
   returnValue: number | string | null;
   trace: DebuggerStepEvent[];

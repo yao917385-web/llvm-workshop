@@ -16,6 +16,7 @@ import { SANDBOX_PRESETS } from '../data/curriculumData';
 import {
   compileMiniCToIR,
   createDebugger,
+  findUnknownPasses,
   formatLLVMIR,
   formatOptPrintDump,
   lowerToTargetAssembly,
@@ -49,6 +50,7 @@ const ALL_PASSES: PassId[] = [
   'sccp',
   'gvn',
   'licm',
+  'slp-vectorizer',
   'dce',
   'structurize-cfg',
 ];
@@ -269,15 +271,16 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
     });
   };
 
-  const paramKeys = useMemo(() => {
+  const paramDefs = useMemo(() => {
     if (!compileResult.ok) return [];
-    const keys = compileResult.displayFn.params.map((p) =>
-      p.name.startsWith('%') ? p.name.slice(1) : p.name
-    );
-    if (compileResult.displayFn.isGpuKernel && !keys.includes('tid')) {
-      keys.push('tid');
+    const defs = compileResult.displayFn.params.map((p) => ({
+      key: p.name.startsWith('%') ? p.name.slice(1) : p.name,
+      type: p.type,
+    }));
+    if (compileResult.displayFn.isGpuKernel && !defs.some((d) => d.key === 'tid')) {
+      defs.push({ key: 'tid', type: 'i32' });
     }
-    return keys;
+    return defs;
   }, [compileResult]);
 
   const activeDiffLog =
@@ -411,7 +414,7 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
             ))}
           </div>
 
-          <div className="lg:col-span-7 flex items-center gap-2">
+          <div className="lg:col-span-7 space-y-1.5">
             <label className="flex-1 flex items-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5">
               <Terminal className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
               <span className="font-mono text-xs text-slate-500 shrink-0">-passes=</span>
@@ -419,10 +422,15 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                 type="text"
                 value={customPassesText}
                 onChange={(e) => handleCustomPassesChange(e.target.value)}
-                placeholder="mem2reg,instcombine,simplifycfg,sccp,gvn,licm,dce"
+                placeholder="mem2reg,instcombine,simplifycfg,sccp,gvn,licm,slp-vectorizer,dce"
                 className="w-full bg-transparent font-mono text-xs text-slate-900 focus:outline-none"
               />
             </label>
+            {findUnknownPasses(customPassesText).length > 0 && (
+              <div className="text-[11px] text-amber-700 font-mono px-1">
+                未识别或当前沙箱未模拟的 Pass: {findUnknownPasses(customPassesText).join(', ')}（支持: mem2reg, instcombine, simplifycfg, sccp, gvn, licm, slp-vectorizer, dce, structurize-cfg）
+              </div>
+            )}
           </div>
         </div>
 
@@ -626,6 +634,11 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
                   <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
                     <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     返回值: {dbgState.returnValue}
+                    {typeof dbgState.returnValue === 'number' && Math.abs(dbgState.returnValue) >= 16 && (
+                      <span className="font-mono text-slate-500">
+                        (0x{(dbgState.returnValue >>> 0).toString(16)})
+                      </span>
+                    )}
                   </span>
                 ) : (
                   <span className="font-mono text-slate-700">
@@ -635,23 +648,46 @@ export const OnlineDebugger: React.FC<OnlineDebuggerProps> = ({
               </div>
             </div>
 
-            {paramKeys.length > 0 && (
+            {paramDefs.length > 0 && (
               <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-3">
                 <span className="text-xs font-semibold text-slate-600">运行入参:</span>
-                {paramKeys.map((k) => (
-                  <label key={k} className="inline-flex items-center gap-1.5 text-xs">
-                    <span className="font-mono text-slate-700">{k} =</span>
-                    <input
-                      type="number"
-                      value={argValues[k] ?? 4}
-                      onChange={(e) => {
-                        const val = parseInt(e.target.value || '0', 10);
-                        setArgValues((prev) => ({ ...prev, [k]: val }));
-                      }}
-                      className="w-16 rounded border border-slate-300 px-2 py-1 font-mono text-xs text-slate-900 focus:border-sky-600 focus:outline-none tabular-nums"
-                    />
-                  </label>
-                ))}
+                {paramDefs.map((p) =>
+                  p.type === 'ptr' ? (
+                    <div key={p.key} className="inline-flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="font-mono text-slate-700">{p.key}[0..3] =</span>
+                      {[0, 1, 2, 3].map((idx) => {
+                        const slotKey = `${p.key}[${idx}]`;
+                        const defaultByte = [0x78, 0x56, 0x34, 0x12][idx];
+                        return (
+                          <input
+                            key={slotKey}
+                            type="number"
+                            aria-label={`${p.key}[${idx}]`}
+                            value={argValues[slotKey] ?? defaultByte}
+                            onChange={(e) => {
+                              const val = parseInt(e.target.value || '0', 10);
+                              setArgValues((prev) => ({ ...prev, [slotKey]: val }));
+                            }}
+                            className="w-14 rounded border border-slate-300 px-1.5 py-1 font-mono text-xs text-slate-900 focus:border-sky-600 focus:outline-none tabular-nums"
+                          />
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <label key={p.key} className="inline-flex items-center gap-1.5 text-xs">
+                      <span className="font-mono text-slate-700">{p.key} =</span>
+                      <input
+                        type="number"
+                        value={argValues[p.key] ?? 4}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value || '0', 10);
+                          setArgValues((prev) => ({ ...prev, [p.key]: val }));
+                        }}
+                        className="w-16 rounded border border-slate-300 px-2 py-1 font-mono text-xs text-slate-900 focus:border-sky-600 focus:outline-none tabular-nums"
+                      />
+                    </label>
+                  )
+                )}
               </div>
             )}
           </div>

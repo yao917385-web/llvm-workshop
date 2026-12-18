@@ -332,6 +332,44 @@ export const PASS_CATALOG: PassSpec[] = [
     cppSkeleton: `// LoopVectorizationCostModel::selectVectorizationFactor\nfor (ElementCount VF = ElementCount::getFixed(2); VF <= MaxVF; VF *= 2) {\n  InstructionCost Cost = expectedCost(VF);\n  if (Cost < BestCost) { BestCost = Cost; ChosenVF = VF; }\n}`,
   },
   {
+    id: 'slp-vectorizer',
+    name: 'SLPVectorizer (超字级并行向量化)',
+    cliFlag: '-passes=slp-vectorizer',
+    category: 'loop-vec',
+    phaseLabel: '基本块级 SIMD 打包 · 水平归约',
+    summary: '在无循环的直线代码 (Straight-line Code) 中自底向上发现同构标量操作或连续字节访存归约树，将其合并为定长 SIMD 向量指令。',
+    coreIdea:
+      '不同于 LoopVectorize 跨循环迭代并行，SLP (Superword-Level Parallelism) 在单个基本块内以连续内存 Store 或水平归约树 (Horizontal Reduction) 为种子，构建同构操作树 (BoUpSLP)，向 TTI 询问向量化净收益 (ScalarCost - VectorCost - Extract/InsertOverhead > 0) 后，用 <N x T> 向量指令替换整棵标量依赖树。',
+    algorithmSteps: [
+      '种子收集：扫描基本块内相邻偏移的连续 Store 序列（如 out[0..3]）或可结合归约树（add / or / xor 等）。',
+      '构建同构树 (BoUpSLP::buildTree)：沿着 Def-Use 链向上追踪操作码与类型一致的同构节点，检查各路操作数是否满足连续内存加载、常量拼装或可广播标量。',
+      '基于 TargetTransformInfo (TTI) 计算 VectorCost vs ScalarCost，若净收益大于阈值则触发向量化替换。',
+      '生成连续宽 load <N x T>、向量扩展/移位、或 @llvm.vector.reduce.<op> 水平归约内在函数，并清理死标量指令。',
+    ],
+    complexity: '受最大树深度 (MaxRecursionDepth) 与单束宽度限制，通常近似 O(N)',
+    preserves: ['DominatorTree', 'LoopInfo'],
+    invalidates: ['ScalarEvolution (局部指令重写)'],
+    targetHooks: [
+      {
+        className: 'TargetTransformInfo (TTI)',
+        methodSignature: 'unsigned getMinVectorRegisterBitWidth() / getMaximumVF(...)',
+        purpose: '控制 SLP 允许打包的最小和最大向量位宽（如 32-bit 4x8b 到 256-bit AVX2）。',
+        cpuOverride: 'x86 SSE/AVX2 与 ARM NEON / RISC-V V 支持 <4 x i8>、<4 x i32> 等原生 SIMD 打包与水平归约。',
+        gpuOverride: 'NVPTX/AMDGPU 侧重向量内存合并（如 ld.global.v4），对于小位宽归约通常拆回标量或交由字节合并优化处理。',
+      },
+      {
+        className: 'TargetTransformInfo (TTI)',
+        methodSignature: 'InstructionCost getArithmeticReductionCost(unsigned Opcode, VectorType *ValTy, ...)',
+        purpose: '评估 @llvm.vector.reduce.or / add 等水平归约操作在目标硬件上的 Shuffle + 归约树开销。',
+        cpuOverride: 'RISC-V V 支持 vredor.vs 单指令归约，x86 需多步 pshufd + por；代价差异直接影响是否打包。',
+        gpuOverride: '单线程内部水平归约无独立硬件向量单元时，代价偏高或仅用于合并连续 Load。',
+      },
+    ],
+    beforeIR: `%b0 = load i8, ptr %p0\n%z0 = zext i8 %b0 to i32\n%b1 = load i8, ptr %p1\n%z1 = zext i8 %b1 to i32\n%s1 = shl i32 %z1, 8\n%r1 = or i32 %z0, %s1`,
+    afterIR: `%v.ld = load <4 x i8>, ptr %p0, align 1\n%v.ext = zext <4 x i8> %v.ld to <4 x i32>\n%v.shl = shl <4 x i32> %v.ext, <i32 0, i32 8, i32 16, i32 24>\n%res = call i32 @llvm.vector.reduce.or.v4i32(<4 x i32> %v.shl)`,
+    cppSkeleton: `// llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp\nBoUpSLP R(&F, ...);\nif (R.isTreeTinyAndNotBeneficial()) return false;\nInstructionCost Cost = R.getTreeCost();\nif (Cost < 0) R.vectorizeTree();`,
+  },
+  {
     id: 'inliner',
     name: 'Inliner (函数内联与成本模型)',
     cliFlag: '-passes=inliner',
@@ -854,6 +892,18 @@ export const SANDBOX_PRESETS: SandboxPreset[] = [
     code: `define i32 @manual_ir(i32 %x) {\nentry:\n  %acc.addr = alloca i32, align 4\n  store i32 1, ptr %acc.addr\n  %cmp = icmp sgt i32 %x, 5\n  br i1 %cmp, label %then, label %else\n\nthen:\n  %t1 = add i32 %x, 0\n  %t2 = mul i32 %t1, 2\n  store i32 %t2, ptr %acc.addr\n  br label %merge\n\nelse:\n  %e1 = sub i32 %x, 1\n  store i32 %e1, ptr %acc.addr\n  br label %merge\n\nmerge:\n  %final = load i32, ptr %acc.addr\n  ret i32 %final\n}`,
     explanation:
       '你可以直接在左侧编辑任意合法 LLVM IR（包括 add/sub/mul/shl/icmp/br/phi/alloca/load/store），点击单步调试实时查看每个基本块的执行与 Phi 来源解析！',
+  },
+  {
+    id: 'slp-byte-pack',
+    title: '06. SLP 向量化：小端字节聚合',
+    subtitle: '连续 4 路 i8 访存与移位归约树打包为 <4 x i32> SIMD',
+    mode: 'c-like',
+    track: 'cpu',
+    recommendedPasses: ['mem2reg', 'slp-vectorizer', 'dce'],
+    defaultArgs: { 'p[0]': 0x78, 'p[1]': 0x56, 'p[2]': 0x34, 'p[3]': 0x12 },
+    code: `#include <stdint.h>\n\nuint32_t load_u32_le(const uint8_t *p) {\n    return (uint32_t)p[0]\n         | ((uint32_t)p[1] << 8)\n         | ((uint32_t)p[2] << 16)\n         | ((uint32_t)p[3] << 24);\n}`,
+    explanation:
+      '开启 slp-vectorizer 后，4 路连续的 load i8 + zext + shl + or 归约树会被识别为同构向量树，直接打包为 load <4 x i8>、zext <4 x i32>、向量 shl 与 @llvm.vector.reduce.or.v4i32，并在 RISC-V RVV 预览中生成 vle8.v / vredor.vs 指令。',
   },
 ];
 
